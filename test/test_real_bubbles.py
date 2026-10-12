@@ -160,7 +160,10 @@ def test_single_bubble(
                     error_map.mean(), np.median(error_map), error_map.max())
 
         # ── 6. Extract detection config ──
-        det_cfg = (config.get("detection") or {}) if config else {}
+        # 注意：必须拷贝！下面会 pop("cleanmap_downsamp_scale") 并按 downsamp 缩放像素参数；
+        # 若直接引用调用方的 config，则同一 config 第二次调用会丢失 downsample 设置
+        # （退化到全分辨率检测，慢约 40 倍且结果不同）。
+        det_cfg = dict(config.get("detection") or {}) if config else {}
         bscfg = dict(config.get("bootstrap", {}) if config else {})
         if n_bootstrap is None:
             n_bootstrap = bscfg.pop("n_bootstrap", None)
@@ -332,7 +335,7 @@ def test_single_bubble(
             _yc_p = _yc_orig if _ds_info else float(yc)
             _rmax_p = _ds_info["original_rmax"] if _ds_info else rmax_pixel
             _rmin_p = result.get("rmin_final", _rmax_p * 0.05)
-            from boundary_detection.extract_circle_boundary import manual_polar_transform
+            from extract_circle_boundary import manual_polar_transform
             _n_radii = max(int(_rmax_p - _rmin_p), 20)
             _prr = np.linspace(_rmin_p, _rmax_p, _n_radii)
             _pb = manual_polar_transform(
