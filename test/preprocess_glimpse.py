@@ -41,6 +41,8 @@ def preprocess_glimpse_image(
     bright_mask_radius_min: int = 3,
     peak_threshold_low: float = 1000.0,
     peak_threshold_high: float = 2000.0,
+    peak_sigma_low: float | None = None,
+    peak_sigma_high: float | None = None,
     peak_radius_low: float = 5.0,
     peak_radius_mid: float = 10.0,
     peak_radius_high: float = 40.0,
@@ -197,29 +199,39 @@ def preprocess_glimpse_image(
         ys = np.round(stars['ycentroid']).astype(int)
         peaks = stars['peak']
 
-        # Peak-based brightness binning for mask radius
+        # Brightness binning for mask radius.
+        # 相对口径（推荐，跨目标可迁移）：s = peak / bg_rms，阈值为无量纲的 σ 倍数。
+        # 绝对口径（旧，向后兼容）：peak 直接与 MJy/sr 阈值比较。
+        use_sigma = peak_sigma_low is not None and peak_sigma_high is not None
+        if use_sigma:
+            s_peak = peaks / bg_rms
+            t_lo, t_hi = float(peak_sigma_low), float(peak_sigma_high)
+        else:
+            s_peak = peaks
+            t_lo, t_hi = peak_threshold_low, peak_threshold_high
         radii = np.full(len(xs), peak_radius_low, dtype=float)
-        radii[(peaks >= peak_threshold_low) & (peaks < peak_threshold_high)] = peak_radius_mid
-        radii[peaks >= peak_threshold_high] = peak_radius_high
+        radii[(s_peak >= t_lo) & (s_peak < t_hi)] = peak_radius_mid
+        radii[s_peak >= t_hi] = peak_radius_high
         radii = np.clip(
             radii, bright_mask_radius_min, bright_mask_radius_max,
         ).astype(int)
 
-        n_low = int(np.sum(peaks < peak_threshold_low))
-        n_mid = int(np.sum((peaks >= peak_threshold_low) & (peaks < peak_threshold_high)))
-        n_high = int(np.sum(peaks >= peak_threshold_high))
+        n_low = int(np.sum(s_peak < t_lo))
+        n_mid = int(np.sum((s_peak >= t_lo) & (s_peak < t_hi)))
+        n_high = int(np.sum(s_peak >= t_hi))
 
         for xc, yc, r in zip(xs, ys, radii):
             if 0 <= yc < work_data.shape[0] and 0 <= xc < work_data.shape[1]:
                 rr = np.sqrt((xx - xc) ** 2 + (yy - yc) ** 2)
                 bright_mask |= rr <= r
+        _unit = "σ" if use_sigma else "MJy/sr"
         logger.info(
-            "DAOStarFinder: %d bright stars, peak<%d:%d r=%.0f, %d≤peak<%d:%d r=%.0f, peak≥%d:%d r=%.0f "
-            "(radius %d-%d px, thr=%.2f, roundness≤%.1f)",
+            "DAOStarFinder: %d bright stars, peak<%.0f%s:%d r=%.0f, %.0f≤peak<%.0f%s:%d r=%.0f, "
+            "peak≥%.0f%s:%d r=%.0f (radius %d-%d px, thr=%.2f, roundness≤%.1f)",
             len(stars),
-            peak_threshold_low, n_low, peak_radius_low,
-            peak_threshold_low, peak_threshold_high, n_mid, peak_radius_mid,
-            peak_threshold_high, n_high, peak_radius_high,
+            t_lo, _unit, n_low, peak_radius_low,
+            t_lo, t_hi, _unit, n_mid, peak_radius_mid,
+            t_hi, _unit, n_high, peak_radius_high,
             radii.min(), radii.max(), abs_threshold, max_ellipticity,
         )
     else:
@@ -561,6 +573,8 @@ def _load_preprocess_config(
         "bright_mask_radius_min": "bright_mask_radius_min",
         "peak_threshold_low": "peak_threshold_low",
         "peak_threshold_high": "peak_threshold_high",
+        "peak_sigma_low": "peak_sigma_low",
+        "peak_sigma_high": "peak_sigma_high",
         "peak_radius_low": "peak_radius_low",
         "peak_radius_mid": "peak_radius_mid",
         "peak_radius_high": "peak_radius_high",
@@ -858,6 +872,19 @@ if __name__ == "__main__":
         help="Peak threshold between mid/high bins (default: 2000)",
     )
     p.add_argument(
+        "--peak-sigma-low",
+        type=float,
+        default=None,
+        help="相对亮度下限阈值（peak/bg_rms，单位 σ）。与 --peak-sigma-high 同时给出时"
+             "启用相对口径（跨目标可迁移），否则退回 peak 绝对阈值",
+    )
+    p.add_argument(
+        "--peak-sigma-high",
+        type=float,
+        default=None,
+        help="相对亮度上限阈值（peak/bg_rms，单位 σ）；>= 该值用 peak_radius_high",
+    )
+    p.add_argument(
         "--peak-radius-low",
         type=float,
         default=None,
@@ -949,6 +976,16 @@ if __name__ == "__main__":
         args.peak_threshold_high
         if args.peak_threshold_high is not None
         else config_params.get("peak_threshold_high", 2000.0)
+    )
+    pk_sig_lo = (
+        args.peak_sigma_low
+        if args.peak_sigma_low is not None
+        else config_params.get("peak_sigma_low")
+    )
+    pk_sig_hi = (
+        args.peak_sigma_high
+        if args.peak_sigma_high is not None
+        else config_params.get("peak_sigma_high")
     )
     pk_r_lo = (
         args.peak_radius_low
@@ -1047,6 +1084,8 @@ if __name__ == "__main__":
         "bright_mask_radius_min": mask_rad_min,
         "peak_threshold_low": pk_thr_lo,
         "peak_threshold_high": pk_thr_hi,
+        "peak_sigma_low": pk_sig_lo,
+        "peak_sigma_high": pk_sig_hi,
         "peak_radius_low": pk_r_lo,
         "peak_radius_mid": pk_r_mid,
         "peak_radius_high": pk_r_hi,

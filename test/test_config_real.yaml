@@ -85,12 +85,26 @@ preprocess:
   # 0 = 完美圆，0.5 = 允许一定椭圆度
   max_ellipticity: 0.5
 
-  # ---- 亮源掩膜半径（按峰值分档）----
+  # ---- 亮源掩膜半径（按亮度分档）----
   # 掩膜半径上限 / 下限（像素）
   bright_mask_radius_max: 50
   bright_mask_radius_min: 2
 
-  # 亮度分档阈值（MJy/sr）
+  # 亮度分档阈值 —— **相对口径（推荐，跨目标可迁移）**
+  # 亮度定义为 s = peak / bg_rms（bg_rms = 全图 sigma-clipped 标准差），
+  # 与检测阈值同尺度（检测阈值本身就是 10×bg_rms），无量纲，换目标仍成立。
+  #   s < peak_sigma_low                         → peak_radius_low
+  #   peak_sigma_low ≤ s < peak_sigma_high       → peak_radius_mid
+  #   s ≥ peak_sigma_high                        → peak_radius_high
+  # 两键都给出时启用相对口径；**任一为空/缺省则退回下面的绝对阈值**（向后兼容，
+  # 复现 v1-submitted 的旧结果请把二者留空）。
+  # N131 标定 + 回归：s<150σ→5px、150σ≤s<1315σ→10px、s≥1315σ→45px；
+  # 1315σ 等价于旧绝对阈值 2000 MJy/sr @N131(bg_rms=1.521)；
+  # N131 边界逐角度 max|Δr|=3.8px < bootstrap 不确定度 5.37px（无显著变化）。
+  peak_sigma_low: 150.0
+  peak_sigma_high: 1315.0
+
+  # 亮度分档阈值（绝对，MJy/sr）—— 旧口径，仅在未启用相对口径时生效
   #   peak < peak_threshold_low                          → peak_radius_low
   #   peak_threshold_low ≤ peak < peak_threshold_high    → peak_radius_mid
   #   peak ≥ peak_threshold_high                         → peak_radius_high
