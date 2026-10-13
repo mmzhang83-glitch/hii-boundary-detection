@@ -998,6 +998,7 @@ def preprocess_single_bubble(
     rr = {
         "name": name,
         "n_sources": result["n_sources"],
+        "photocal": result.get("photocal"),
         "sigma_mean": float(sigma_map.mean()),
         "sigma_median": float(np.median(sigma_map)),
         "elapsed_sec": elapsed,
