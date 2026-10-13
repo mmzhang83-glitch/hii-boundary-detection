@@ -104,6 +104,20 @@ preprocess:
   peak_sigma_low: 150.0
   peak_sigma_high: 1315.0
 
+  # ---- 星表定标口径（photocal，最推荐：真实 8µm 星等）----
+  # 流程：DAOStarFinder 测光 → 下载/读缓存天区星表(VizieR II/293) → 拟合测光零点 ZP
+  #       → m_true = -2.5*log10(flux) + ZP → 按 m_true 分档。
+  # 阈值在 N131 上标定（复现现行掩膜 99.8%）。
+  #   m_true < mag_low   → peak_radius_high (45)
+  #   mag_low ≤ m_true < mag_high → peak_radius_mid (10)
+  #   m_true ≥ mag_high  → peak_radius_low  (5)
+  # 星表缓存：<output_dir>/catalogs/{name}_II293.ecsv；命中缓存不联网。
+  photocal: false          # true 时启用（优先级高于 peak_sigma_*/peak_threshold_*）
+  mag_low: 4.75
+  mag_high: 5.80
+  catalog_min_matches: 5   # 匹配数低于此值 → 回退解析零点 ZP0-2.5log10(bg_rms)
+  # catalog_dir: null      # 默认 <output_dir>/catalogs
+
   # 亮度分档阈值（绝对，MJy/sr）—— 旧口径，仅在未启用相对口径时生效
   #   peak < peak_threshold_low                          → peak_radius_low
   #   peak_threshold_low ≤ peak < peak_threshold_high    → peak_radius_mid

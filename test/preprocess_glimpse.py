@@ -28,6 +28,171 @@ import matplotlib.pyplot as plt
 logger = logging.getLogger("hii_boundary.preprocess")
 
 
+# ---------------------------------------------------------------------------
+# 测光定标（Step 3b）：星表 → 零点 → 真实 8 µm 星等
+# ---------------------------------------------------------------------------
+
+ZP0_ANALYTIC = 10.589          # ZP + 2.5*log10(bg_rms) 的实测常数（1.2"/px GLIMPSE 8µm + 本管线）
+MATCH_RADIUS_PX = 2.0          # 检出 ↔ 星表 匹配半径（像素）
+
+
+def _load_glimpse_catalog(header, catalog_dir, name, shape=None):
+    """读或下载 VizieR II/293（GLIMPSE I）天区星表，返回 (Table, cache_path)。命中缓存则不联网。"""
+    from pathlib import Path as _P
+    from astropy.table import Table
+    from astropy.wcs import WCS
+    from astropy.wcs.utils import proj_plane_pixel_scales
+    import astropy.units as u
+    from astroquery.vizier import Vizier
+
+    cache_dir = _P(catalog_dir) if catalog_dir else None
+    if cache_dir is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache = cache_dir / f"{name}_II293.ecsv"
+        if cache.is_file():
+            logger.info("  photocal: 星表缓存命中 ← %s", cache.name)
+            return Table.read(cache), str(cache)
+    else:
+        cache = None
+
+    w = WCS(header)
+    # 注意：header 可能已被上层剥掉 NAXIS1/NAXIS2（结构关键字清理）→ 优先用传入的数组形状
+    if shape is not None:
+        ny, nx = int(shape[0]), int(shape[1])
+    else:
+        ny, nx = int(header["NAXIS2"]), int(header["NAXIS1"])
+    cen = w.pixel_to_world((nx - 1) / 2.0, (ny - 1) / 2.0)
+    px_deg = float(np.mean(proj_plane_pixel_scales(w)))        # deg / pixel
+    rad = (0.5 * np.hypot(nx, ny) * px_deg * 1.05) * u.deg     # 覆盖半径 + 5% 余量
+    viz = Vizier(columns=["GLIMPSE", "RAJ2000", "DEJ2000", "C", "8.0mag"],
+                 column_filters={"8.0mag": "<20"}, row_limit=200000)
+    res = viz.query_region(cen, radius=rad, catalog="II/293")
+    if not res:
+        raise RuntimeError("VizieR II/293 查询返回空")
+    tbl = res[0]
+    logger.info("  photocal: 星表 II/293 命中 %d 个源（半径 %.3f°）", len(tbl), rad.to_value(u.deg))
+    if cache is not None:
+        tbl.write(cache, overwrite=True)
+    return tbl, str(cache) if cache is not None else None
+
+
+def _plot_photocal(fig_path, m_cal, m_cat, res, good, zp, a, b, info, name):
+    """定标诊断图。
+
+    左 panel：定标后星等 ``m_cal`` vs 星表 ``8.0mag``（含 1:1 线与自由斜率拟合线）
+    右 panel：``m_cal − m_cat`` vs 星表 ``8.0mag``（含 0 线、±RMS 带，标注 ZP/slope/RMS/n）
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots(1, 2, figsize=(11, 5))
+
+    ax[0].scatter(m_cal[good], m_cat[good], s=14, alpha=0.75, label="used")
+    if (~good).any():
+        ax[0].scatter(m_cal[~good], m_cat[~good], s=14, facecolors="none",
+                      edgecolors="0.6", label="clipped")
+    lo = float(np.nanmin(np.concatenate([m_cal[good], m_cat[good]])))
+    hi = float(np.nanmax(np.concatenate([m_cal[good], m_cat[good]])))
+    pad = 0.05 * (hi - lo)
+    ax[0].plot([lo - pad, hi + pad], [lo - pad, hi + pad], "k--", lw=1, label="1:1")
+    xs = np.linspace(lo, hi, 50)
+    ax[0].plot(xs, a * xs + b, "r-", lw=1.2, label=f"fit: a={a:.3f}, b={b:.2f}")
+    ax[0].set_xlabel("m_cal  (calibrated 8µm mag)")
+    ax[0].set_ylabel("catalog 8.0mag")
+    ax[0].set_title(f"{name} — photometric calibration (n={info.get('n_used', 0)})")
+    ax[0].legend(fontsize=8); ax[0].grid(alpha=.25)
+
+    rms = info.get("rms", float("nan"))
+    ax[1].scatter(m_cat[good], res[good], s=14, alpha=0.75)
+    if (~good).any():
+        ax[1].scatter(m_cat[~good], res[~good], s=14, facecolors="none", edgecolors="0.6")
+    ax[1].axhline(0.0, color="r", lw=1.2)
+    ax[1].axhline(rms, color="r", ls=":", lw=1)
+    ax[1].axhline(-rms, color="r", ls=":", lw=1)
+    ax[1].set_xlabel("catalog 8.0mag")
+    ax[1].set_ylabel("m_cal − m_cat  (mag)")
+    ax[1].set_title(f"residual — ZP={zp:.3f}  slope={a:.3f}  RMS={rms:.3f}  "
+                    f"n={info.get('n_used', 0)}/{info.get('n_matched', 0)}")
+    ax[1].grid(alpha=.25)
+    fig.tight_layout()
+    fig.savefig(str(fig_path), dpi=140, bbox_inches="tight")
+    plt.close(fig)
+
+
+def _photometric_calibration(stars, header, bg_rms, figure_path, catalog_dir, name,
+                             min_matches, shape=None):
+    """Step 3b：DAOStarFinder 测光 → 星表零点 → 真实 8µm 星等。
+
+    返回 (m_true, info)。info 含 zp / slope / intercept / rms / n_matched / n_used /
+    source / fallback / cache，供 manifest 记录。
+    """
+    from astropy.coordinates import SkyCoord
+    from astropy.stats import sigma_clip
+    from astropy.wcs import WCS
+    from astropy.wcs.utils import proj_plane_pixel_scales
+
+    info = {"zp": None, "slope": None, "intercept": None, "rms": None,
+            "n_matched": 0, "n_used": 0, "source": None, "fallback": None, "cache": None}
+
+    flux = np.asarray(stars["flux"], dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        m_dao = -2.5 * np.log10(flux)
+    m_dao = np.where(np.isfinite(m_dao), m_dao, np.nan)
+
+    zp = None
+    if header is not None:
+        try:
+            tbl, cache_path = _load_glimpse_catalog(header, catalog_dir, name, shape)
+            info["cache"] = cache_path
+        except Exception as exc:                       # 网络/查询失败 → 回退
+            logger.warning("  photocal: 星表获取失败（%s）→ 回退解析零点", exc)
+            tbl = None
+        if tbl is not None and len(tbl) > 0:
+            w = WCS(header)
+            xy = w.pixel_to_world(np.asarray(stars["xcentroid"], float),
+                                  np.asarray(stars["ycentroid"], float))
+            cat = SkyCoord(np.asarray(tbl["RAJ2000"], float),
+                           np.asarray(tbl["DEJ2000"], float), unit="deg")
+            idx, sep, _ = xy.match_to_catalog_sky(cat)
+            px_scale = float(np.mean(proj_plane_pixel_scales(w))) * 3600.0    # arcsec/px
+            ok = np.isfinite(m_dao) & (sep.arcsec / px_scale < MATCH_RADIUS_PX)
+            best = {}
+            for i in np.where(ok)[0]:
+                j = int(idx[i])
+                if j not in best or flux[i] > flux[best[j]]:
+                    best[j] = i
+            keep = np.array(sorted(best.values()), dtype=int)
+            info["n_matched"] = int(len(keep))
+            if len(keep) >= min_matches:
+                m_cat = np.asarray(tbl["8.0mag"], float)[idx[keep]]
+                # 先在斜率=1 的假设下定 ZP（对 m_cat − m_dao 做 σ-clip 取中值）
+                d0 = m_cat - m_dao[keep]
+                good = ~sigma_clip(d0, sigma=3.0, maxiters=5, masked=True).mask
+                zp = float(np.median(d0[good]))
+                m_cal = m_dao[keep] + zp                      # 定标后星等
+                res = m_cal - m_cat                           # 定标后残差（中值≈0）
+                a, b = np.polyfit(m_cal[good], m_cat[good], 1)
+                info.update(zp=zp, n_used=int(np.sum(good)), source="catalog",
+                            slope=float(a), intercept=float(b),
+                            rms=float(np.std(res[good], ddof=1)) if np.sum(good) > 1 else float("nan"))
+                if figure_path is not None:
+                    try:
+                        _plot_photocal(figure_path, m_cal, m_cat, res, good, zp, a, b, info, name)
+                        logger.info("  photocal: 定标图 → %s", str(figure_path).split("/")[-1])
+                    except Exception as exc:
+                        logger.warning("  photocal: 出图失败（%s）", exc)
+                logger.info("  photocal: ZP=%.3f  slope=%.3f  RMS=%.3f  n=%d/%d",
+                            zp, a, info["rms"], info["n_used"], info["n_matched"])
+            else:
+                info["source"] = "catalog_too_few"
+    if zp is None:
+        zp = ZP0_ANALYTIC - 2.5 * np.log10(bg_rms)
+        info.update(zp=zp, fallback="analytic_zp",
+                    source=(info["source"] or "no_catalog"))
+        logger.warning("  photocal: 匹配不足/无星表 → 解析零点 ZP=%.3f", zp)
+    return m_dao + zp, info
+
+
 def preprocess_glimpse_image(
     data: np.ndarray,
     n_scales: int = 5,
@@ -43,6 +208,16 @@ def preprocess_glimpse_image(
     peak_threshold_high: float = 2000.0,
     peak_sigma_low: float | None = None,
     peak_sigma_high: float | None = None,
+    flux_low: float | None = None,
+    flux_high: float | None = None,
+    photocal: bool = False,
+    mag_low: float = 4.75,
+    mag_high: float = 5.80,
+    header=None,
+    catalog_dir: str | None = None,
+    catalog_name: str | None = None,
+    photocal_figure: str | None = None,
+    catalog_min_matches: int = 5,
     peak_radius_low: float = 5.0,
     peak_radius_mid: float = 10.0,
     peak_radius_high: float = 40.0,
@@ -194,46 +369,87 @@ def preprocess_glimpse_image(
     )
     stars = finder(work_data - median_bg)
     bright_mask = np.zeros(work_data.shape, dtype=bool)
+    _photocal_info = None
     if stars is not None and len(stars) > 0:
         xs = np.round(stars['xcentroid']).astype(int)
         ys = np.round(stars['ycentroid']).astype(int)
         peaks = stars['peak']
 
         # Brightness binning for mask radius.
-        # 相对口径（推荐，跨目标可迁移）：s = peak / bg_rms，阈值为无量纲的 σ 倍数。
-        # 绝对口径（旧，向后兼容）：peak 直接与 MJy/sr 阈值比较。
-        use_sigma = peak_sigma_low is not None and peak_sigma_high is not None
-        if use_sigma:
+        # 三种口径（优先级 photocal > flux > sigma > 绝对）：
+        #   photocal   ：星表定标后的真实 8µm 星等 m_true（绝对、跨目标可迁移）
+        #   sigma      ：s = peak / bg_rms（相对本底噪声）
+        #   flux       ：DAOStarFinder 的 flux 列
+        #   绝对（旧） ：peak 直接与 MJy/sr 阈值比较（向后兼容）
+        use_photocal = bool(photocal) and header is not None
+        use_flux = (not use_photocal) and flux_low is not None and flux_high is not None
+        use_sigma = (not use_photocal) and (not use_flux) and \
+            peak_sigma_low is not None and peak_sigma_high is not None
+        if use_photocal:
+            _fig = photocal_figure or (
+                str(Path(output_dir) / f"{debug_prefix}_photocal.png")
+                if (output_dir is not None and debug_prefix) else None)
+            _catdir = catalog_dir or (
+                str(Path(output_dir) / "catalogs") if output_dir is not None else None)
+            _cname = catalog_name or debug_prefix or "target"
+            m_true, _photocal_info = _photometric_calibration(
+                stars, header, bg_rms, _fig, _catdir, _cname, catalog_min_matches,
+                shape=work_data.shape)
+            radii = np.full(len(xs), peak_radius_low, dtype=float)
+            radii[m_true < mag_high] = peak_radius_mid
+            radii[m_true < mag_low] = peak_radius_high
+            radii = np.clip(radii, bright_mask_radius_min, bright_mask_radius_max).astype(int)
+            n_low = int(np.sum(m_true >= mag_high))
+            n_mid = int(np.sum((m_true >= mag_low) & (m_true < mag_high)))
+            n_high = int(np.sum(m_true < mag_low))
+            logger.info(
+                "DAOStarFinder(photocal): %d bright stars, m_true≥%.2f:%d r=%.0f, "
+                "%.2f≤m_true<%.2f:%d r=%.0f, m_true<%.2f:%d r=%.0f "
+                "(ZP=%.3f, src=%s, radius %d-%d px)",
+                len(stars), mag_high, n_low, peak_radius_low,
+                mag_low, mag_high, n_mid, peak_radius_mid,
+                mag_low, n_high, peak_radius_high,
+                _photocal_info.get("zp", float("nan")), _photocal_info.get("source"),
+                radii.min(), radii.max())
+        if use_photocal:
+            pass
+        elif use_flux:
+            # 相对口径之二：用 DAOStarFinder 的 flux（= 卷积峰/有效阈值 ≈ 局部噪声归一化亮度）
+            s_peak = np.asarray(stars['flux'], dtype=float)
+            t_lo, t_hi = float(flux_low), float(flux_high)
+        elif use_sigma:
             s_peak = peaks / bg_rms
             t_lo, t_hi = float(peak_sigma_low), float(peak_sigma_high)
         else:
             s_peak = peaks
             t_lo, t_hi = peak_threshold_low, peak_threshold_high
-        radii = np.full(len(xs), peak_radius_low, dtype=float)
-        radii[(s_peak >= t_lo) & (s_peak < t_hi)] = peak_radius_mid
-        radii[s_peak >= t_hi] = peak_radius_high
-        radii = np.clip(
-            radii, bright_mask_radius_min, bright_mask_radius_max,
-        ).astype(int)
+        if not use_photocal:
+            radii = np.full(len(xs), peak_radius_low, dtype=float)
+            radii[(s_peak >= t_lo) & (s_peak < t_hi)] = peak_radius_mid
+            radii[s_peak >= t_hi] = peak_radius_high
+            radii = np.clip(
+                radii, bright_mask_radius_min, bright_mask_radius_max,
+            ).astype(int)
 
-        n_low = int(np.sum(s_peak < t_lo))
-        n_mid = int(np.sum((s_peak >= t_lo) & (s_peak < t_hi)))
-        n_high = int(np.sum(s_peak >= t_hi))
+            n_low = int(np.sum(s_peak < t_lo))
+            n_mid = int(np.sum((s_peak >= t_lo) & (s_peak < t_hi)))
+            n_high = int(np.sum(s_peak >= t_hi))
 
         for xc, yc, r in zip(xs, ys, radii):
             if 0 <= yc < work_data.shape[0] and 0 <= xc < work_data.shape[1]:
                 rr = np.sqrt((xx - xc) ** 2 + (yy - yc) ** 2)
                 bright_mask |= rr <= r
-        _unit = "σ" if use_sigma else "MJy/sr"
-        logger.info(
-            "DAOStarFinder: %d bright stars, peak<%.0f%s:%d r=%.0f, %.0f≤peak<%.0f%s:%d r=%.0f, "
-            "peak≥%.0f%s:%d r=%.0f (radius %d-%d px, thr=%.2f, roundness≤%.1f)",
-            len(stars),
-            t_lo, _unit, n_low, peak_radius_low,
-            t_lo, t_hi, _unit, n_mid, peak_radius_mid,
-            t_hi, _unit, n_high, peak_radius_high,
-            radii.min(), radii.max(), abs_threshold, max_ellipticity,
-        )
+        _unit = "flux" if use_flux else ("σ" if use_sigma else "MJy/sr")
+        if not use_photocal:
+            logger.info(
+                "DAOStarFinder: %d bright stars, peak<%.0f%s:%d r=%.0f, %.0f≤peak<%.0f%s:%d r=%.0f, "
+                "peak≥%.0f%s:%d r=%.0f (radius %d-%d px, thr=%.2f, roundness≤%.1f)",
+                len(stars),
+                t_lo, _unit, n_low, peak_radius_low,
+                t_lo, t_hi, _unit, n_mid, peak_radius_mid,
+                t_hi, _unit, n_high, peak_radius_high,
+                radii.min(), radii.max(), abs_threshold, max_ellipticity,
+            )
     else:
         logger.info("DAOStarFinder: no bright stars found (thr=%.2f)", abs_threshold)
 
@@ -512,6 +728,7 @@ def preprocess_glimpse_image(
         "work_data": original_work,
         "precleaned_work": filled_work,
         "scales": coeffs.data,  # w1..wN, cN
+        "photocal": _photocal_info,
     }
 
 
@@ -575,6 +792,11 @@ def _load_preprocess_config(
         "peak_threshold_high": "peak_threshold_high",
         "peak_sigma_low": "peak_sigma_low",
         "peak_sigma_high": "peak_sigma_high",
+        "photocal": "photocal",
+        "mag_low": "mag_low",
+        "mag_high": "mag_high",
+        "catalog_dir": "catalog_dir",
+        "catalog_min_matches": "catalog_min_matches",
         "peak_radius_low": "peak_radius_low",
         "peak_radius_mid": "peak_radius_mid",
         "peak_radius_high": "peak_radius_high",
@@ -660,7 +882,10 @@ def preprocess_single_bubble(
     if config.get("debug_scales"):
         config["output_dir"] = str(output_dir)  # ensure scales go to preprocess dir
     t0 = time.perf_counter()
-    result = preprocess_glimpse_image(data, **config, debug_prefix=name)
+    _cfg = dict(config)
+    _cfg.setdefault("header", original_header)      # photocal 需要 WCS
+    _cfg.setdefault("output_dir", str(output_dir))  # photocal 需要（定标图 / 星表缓存目录）
+    result = preprocess_glimpse_image(data, **_cfg, debug_prefix=name)
     elapsed = time.perf_counter() - t0
 
     # ── 3. Save FITS ──
@@ -885,6 +1110,34 @@ if __name__ == "__main__":
         help="相对亮度上限阈值（peak/bg_rms，单位 σ）；>= 该值用 peak_radius_high",
     )
     p.add_argument(
+        "--photocal",
+        action="store_true",
+        help="启用星表定标分档（需要 WCS；会联网查 VizieR II/293 并缓存）",
+    )
+    p.add_argument(
+        "--mag-low",
+        type=float,
+        default=None,
+        help="photocal: m_true < 此值 → peak_radius_high（默认 4.75）",
+    )
+    p.add_argument(
+        "--mag-high",
+        type=float,
+        default=None,
+        help="photocal: m_true < 此值 → peak_radius_mid（默认 5.80）",
+    )
+    p.add_argument(
+        "--catalog-dir",
+        default=None,
+        help="photocal: 星表缓存目录（默认 <output_dir>/catalogs）",
+    )
+    p.add_argument(
+        "--catalog-min-matches",
+        type=int,
+        default=None,
+        help="photocal: 匹配数低于此值则回退解析零点（默认 5）",
+    )
+    p.add_argument(
         "--peak-radius-low",
         type=float,
         default=None,
@@ -1086,6 +1339,12 @@ if __name__ == "__main__":
         "peak_threshold_high": pk_thr_hi,
         "peak_sigma_low": pk_sig_lo,
         "peak_sigma_high": pk_sig_hi,
+        "photocal": bool(args.photocal),
+        "mag_low": (args.mag_low if args.mag_low is not None else config_params.get("mag_low", 4.75)),
+        "mag_high": (args.mag_high if args.mag_high is not None else config_params.get("mag_high", 5.80)),
+        "catalog_dir": (args.catalog_dir if args.catalog_dir is not None else config_params.get("catalog_dir")),
+        "catalog_min_matches": (args.catalog_min_matches if args.catalog_min_matches is not None
+                                else config_params.get("catalog_min_matches", 5)),
         "peak_radius_low": pk_r_lo,
         "peak_radius_mid": pk_r_mid,
         "peak_radius_high": pk_r_hi,
