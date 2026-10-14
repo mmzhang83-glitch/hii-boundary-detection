@@ -32,7 +32,15 @@ logger = logging.getLogger("hii_boundary.preprocess")
 # 测光定标（Step 3b）：星表 → 零点 → 真实 8 µm 星等
 # ---------------------------------------------------------------------------
 
-ZP0_ANALYTIC = 10.589          # ZP + 2.5*log10(bg_rms) 的实测常数（1.2"/px GLIMPSE 8µm + 本管线）
+# 孔径测光口径（Step 3b 定标用）
+APERTURE_RADIUS_PX = 3.0       # 孔径半径（像素）≈ FWHM
+ANNULUS_IN_PX = 6.0            # 本底环内半径（像素）
+ANNULUS_OUT_PX = 9.0           # 本底环外半径（像素）
+# 孔径测光零点常数（上述口径 + 1.2"/px GLIMPSE 8µm）：12 目标实测 15.391–15.448，
+# 中值 15.420、标准差 0.017 mag，与 bg_rms / 视野大小无关。
+# 仅在星表不可用、或匹配数 < catalog_min_matches 时回退使用。
+# ⚠ 改变 APERTURE_RADIUS_PX（或 PSF/像素尺度）会改变该常数。
+ZP0_APERTURE = 15.420
 MATCH_RADIUS_PX = 2.0          # 检出 ↔ 星表 匹配半径（像素）
 
 
@@ -119,12 +127,59 @@ def _plot_photocal(fig_path, m_cal, m_cat, res, good, zp, a, b, info, name):
     plt.close(fig)
 
 
-def _photometric_calibration(stars, header, bg_rms, figure_path, catalog_dir, name,
-                             min_matches, shape=None):
-    """Step 3b：DAOStarFinder 测光 → 星表零点 → 真实 8µm 星等。
+def _aperture_photometry(data, x, y, ap_radius=APERTURE_RADIUS_PX,
+                         ann_in=ANNULUS_IN_PX, ann_out=ANNULUS_OUT_PX):
+    """对给定质心做孔径测光（局部本底取环形中值），返回 (flux, m_inst, valid)。
 
-    返回 (m_true, info)。info 含 zp / slope / intercept / rms / n_matched / n_used /
-    source / fallback / cache，供 manifest 记录。
+    ⚠ 不要用 ``DAOStarFinder`` 返回的 ``flux`` 做测光定标：它的定义是
+    「卷积峰密度 ÷ 有效检测阈值」（``threshold_eff = threshold × kernel.relerr``），
+    是阈值归一化的检测统计量，因而 ∝ 1/bg_rms，**不是仪器流量**。
+    本函数给出真正的孔径流量（数据单位 × 像素²，已扣局部本底）。
+
+    valid：星点完全落在图内（含本底环）、流量有限且为正、孔径无缺失像素。
+    """
+    from photutils.aperture import CircularAperture, CircularAnnulus, ApertureStats
+    from astropy.stats import SigmaClip
+
+    data = np.asarray(data, dtype=float)
+    x = np.atleast_1d(np.asarray(x, dtype=float))
+    y = np.atleast_1d(np.asarray(y, dtype=float))
+    finite = np.isfinite(data)
+    work = np.where(finite, data, 0.0)          # NaN 占位（由 mask 排除）
+    pos = np.column_stack([x, y])
+
+    ap = CircularAperture(pos, r=ap_radius)
+    ann = CircularAnnulus(pos, r_in=ann_in, r_out=ann_out)
+
+    ap_stats = ApertureStats(work, ap, mask=~finite)
+    ap_sum = np.asarray(ap_stats.sum, dtype=float)
+    ap_area = np.asarray(ap_stats.sum_aper_area.value, dtype=float)
+    bkg = np.asarray(
+        ApertureStats(work, ann, mask=~finite,
+                      sigma_clip=SigmaClip(sigma=3.0, maxiters=5)).median,
+        dtype=float)
+
+    flux = ap_sum - bkg * ap.area
+    with np.errstate(divide="ignore", invalid="ignore"):
+        m_inst = -2.5 * np.log10(flux)
+
+    ny, nx = data.shape
+    inside = ((x >= ann_out) & (y >= ann_out)
+              & (x <= nx - 1 - ann_out) & (y <= ny - 1 - ann_out))
+    valid = inside & np.isfinite(flux) & (flux > 0) & (ap_area > 0.99 * ap.area)
+    return flux, m_inst, valid
+
+
+def _photometric_calibration(stars, data, header, figure_path, catalog_dir, name,
+                             min_matches, shape=None,
+                             ap_radius=APERTURE_RADIUS_PX,
+                             ann_in=ANNULUS_IN_PX, ann_out=ANNULUS_OUT_PX):
+    """Step 3b：孔径测光 → 星表零点 → 真实 8µm 星等。
+
+    ``data`` 必须是 DAOStarFinder 检出所用的同一幅图（Step 1 的 ``work_data``）。
+    返回 (m_true, info)：m_true 为**所有**检出源在该孔径口径下的定标后星等。
+    info 含 zp / slope / intercept / rms / n_matched / n_used / n_aperture /
+    source / fallback / cache / 孔径口径，供 manifest 记录。
     """
     from astropy.coordinates import SkyCoord
     from astropy.stats import sigma_clip
@@ -132,12 +187,15 @@ def _photometric_calibration(stars, header, bg_rms, figure_path, catalog_dir, na
     from astropy.wcs.utils import proj_plane_pixel_scales
 
     info = {"zp": None, "slope": None, "intercept": None, "rms": None,
-            "n_matched": 0, "n_used": 0, "source": None, "fallback": None, "cache": None}
+            "n_matched": 0, "n_used": 0, "n_aperture": 0,
+            "source": None, "fallback": None, "cache": None,
+            "ap_radius": float(ap_radius), "ann_in": float(ann_in),
+            "ann_out": float(ann_out)}
 
-    flux = np.asarray(stars["flux"], dtype=float)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        m_dao = -2.5 * np.log10(flux)
-    m_dao = np.where(np.isfinite(m_dao), m_dao, np.nan)
+    x = np.asarray(stars["xcentroid"], dtype=float)
+    y = np.asarray(stars["ycentroid"], dtype=float)
+    flux, m_inst, valid = _aperture_photometry(data, x, y, ap_radius, ann_in, ann_out)
+    info["n_aperture"] = int(np.sum(valid))
 
     zp = None
     if header is not None:
@@ -145,17 +203,16 @@ def _photometric_calibration(stars, header, bg_rms, figure_path, catalog_dir, na
             tbl, cache_path = _load_glimpse_catalog(header, catalog_dir, name, shape)
             info["cache"] = cache_path
         except Exception as exc:                       # 网络/查询失败 → 回退
-            logger.warning("  photocal: 星表获取失败（%s）→ 回退解析零点", exc)
+            logger.warning("  photocal: 星表获取失败（%s）→ 回退固定零点", exc)
             tbl = None
         if tbl is not None and len(tbl) > 0:
             w = WCS(header)
-            xy = w.pixel_to_world(np.asarray(stars["xcentroid"], float),
-                                  np.asarray(stars["ycentroid"], float))
+            xy = w.pixel_to_world(x, y)
             cat = SkyCoord(np.asarray(tbl["RAJ2000"], float),
                            np.asarray(tbl["DEJ2000"], float), unit="deg")
             idx, sep, _ = xy.match_to_catalog_sky(cat)
             px_scale = float(np.mean(proj_plane_pixel_scales(w))) * 3600.0    # arcsec/px
-            ok = np.isfinite(m_dao) & (sep.arcsec / px_scale < MATCH_RADIUS_PX)
+            ok = valid & (sep.arcsec / px_scale < MATCH_RADIUS_PX)
             best = {}
             for i in np.where(ok)[0]:
                 j = int(idx[i])
@@ -165,11 +222,11 @@ def _photometric_calibration(stars, header, bg_rms, figure_path, catalog_dir, na
             info["n_matched"] = int(len(keep))
             if len(keep) >= min_matches:
                 m_cat = np.asarray(tbl["8.0mag"], float)[idx[keep]]
-                # 先在斜率=1 的假设下定 ZP（对 m_cat − m_dao 做 σ-clip 取中值）
-                d0 = m_cat - m_dao[keep]
+                # 先在斜率=1 的假设下定 ZP（对 m_cat − m_inst 做 σ-clip 取中值）
+                d0 = m_cat - m_inst[keep]
                 good = ~sigma_clip(d0, sigma=3.0, maxiters=5, masked=True).mask
                 zp = float(np.median(d0[good]))
-                m_cal = m_dao[keep] + zp                      # 定标后星等
+                m_cal = m_inst[keep] + zp                     # 定标后星等
                 res = m_cal - m_cat                           # 定标后残差（中值≈0）
                 a, b = np.polyfit(m_cal[good], m_cat[good], 1)
                 info.update(zp=zp, n_used=int(np.sum(good)), source="catalog",
@@ -181,16 +238,17 @@ def _photometric_calibration(stars, header, bg_rms, figure_path, catalog_dir, na
                         logger.info("  photocal: 定标图 → %s", str(figure_path).split("/")[-1])
                     except Exception as exc:
                         logger.warning("  photocal: 出图失败（%s）", exc)
-                logger.info("  photocal: ZP=%.3f  slope=%.3f  RMS=%.3f  n=%d/%d",
-                            zp, a, info["rms"], info["n_used"], info["n_matched"])
+                logger.info("  photocal: ZP=%.3f  slope=%.3f  RMS=%.3f  n=%d/%d (孔径有效 %d/%d)",
+                            zp, a, info["rms"], info["n_used"], info["n_matched"],
+                            info["n_aperture"], len(x))
             else:
                 info["source"] = "catalog_too_few"
     if zp is None:
-        zp = ZP0_ANALYTIC - 2.5 * np.log10(bg_rms)
-        info.update(zp=zp, fallback="analytic_zp",
+        zp = ZP0_APERTURE
+        info.update(zp=zp, fallback="fixed_zp",
                     source=(info["source"] or "no_catalog"))
-        logger.warning("  photocal: 匹配不足/无星表 → 解析零点 ZP=%.3f", zp)
-    return m_dao + zp, info
+        logger.warning("  photocal: 匹配不足/无星表 → 固定零点 ZP=%.3f", zp)
+    return m_inst + zp, info
 
 
 def preprocess_glimpse_image(
@@ -218,6 +276,9 @@ def preprocess_glimpse_image(
     catalog_name: str | None = None,
     photocal_figure: str | None = None,
     catalog_min_matches: int = 5,
+    photocal_ap_radius: float = APERTURE_RADIUS_PX,
+    photocal_ann_in: float = ANNULUS_IN_PX,
+    photocal_ann_out: float = ANNULUS_OUT_PX,
     peak_radius_low: float = 5.0,
     peak_radius_mid: float = 10.0,
     peak_radius_high: float = 40.0,
@@ -302,6 +363,20 @@ def preprocess_glimpse_image(
         DAOStarFinder detection threshold for refine (× rms_clean). Lower
         than initial detection_threshold because residuals are dimmer.
         Default 3.0.
+    photocal : bool
+        If True, bin bright-source mask radii by catalog-calibrated true 8 µm
+        magnitudes (VizieR II/293). Requires ``header`` (WCS). Instrumental
+        fluxes come from **aperture photometry** (``photocal_ap_radius`` +
+        annulus background), never from ``DAOStarFinder.flux`` (that column is a
+        threshold-normalised detection statistic). The zero point is solved per
+        image against the catalog; fails back to ``ZP0_APERTURE``.
+    photocal_ap_radius : float
+        Circular aperture radius in pixels for calibration photometry
+        (default 3.0 ≈ FWHM).
+    photocal_ann_in : float
+        Local background annulus inner radius in pixels (default 6.0).
+    photocal_ann_out : float
+        Local background annulus outer radius in pixels (default 9.0).
     debug_scales : bool
         If True, save all à trous decomposition scales as FITS files.
     output_dir : str or Path, optional
@@ -393,8 +468,10 @@ def preprocess_glimpse_image(
                 str(Path(output_dir) / "catalogs") if output_dir is not None else None)
             _cname = catalog_name or debug_prefix or "target"
             m_true, _photocal_info = _photometric_calibration(
-                stars, header, bg_rms, _fig, _catdir, _cname, catalog_min_matches,
-                shape=work_data.shape)
+                stars, work_data, header, _fig, _catdir, _cname, catalog_min_matches,
+                shape=work_data.shape,
+                ap_radius=photocal_ap_radius, ann_in=photocal_ann_in,
+                ann_out=photocal_ann_out)
             radii = np.full(len(xs), peak_radius_low, dtype=float)
             radii[m_true < mag_high] = peak_radius_mid
             radii[m_true < mag_low] = peak_radius_high
@@ -797,6 +874,9 @@ def _load_preprocess_config(
         "mag_high": "mag_high",
         "catalog_dir": "catalog_dir",
         "catalog_min_matches": "catalog_min_matches",
+        "photocal_ap_radius": "photocal_ap_radius",
+        "photocal_ann_in": "photocal_ann_in",
+        "photocal_ann_out": "photocal_ann_out",
         "peak_radius_low": "peak_radius_low",
         "peak_radius_mid": "peak_radius_mid",
         "peak_radius_high": "peak_radius_high",
