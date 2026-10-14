@@ -1216,7 +1216,7 @@ if __name__ == "__main__":
         "--catalog-min-matches",
         type=int,
         default=None,
-        help="photocal: 匹配数低于此值则回退解析零点（默认 5）",
+        help="photocal: 星表匹配对数低于此值则回退固定零点 ZP0_APERTURE=15.420（默认 5）",
     )
     p.add_argument(
         "--peak-radius-low",

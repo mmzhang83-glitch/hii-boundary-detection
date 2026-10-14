@@ -105,8 +105,12 @@ preprocess:
   peak_sigma_high: 1315.0
 
   # ---- 星表定标口径（photocal，最推荐：真实 8µm 星等）----
-  # 流程：DAOStarFinder 测光 → 下载/读缓存天区星表(VizieR II/293) → 拟合测光零点 ZP
-  #       → m_true = -2.5*log10(flux) + ZP → 按 m_true 分档。
+  # 流程：DAOStarFinder 检测 → **孔径测光**（r=photocal_ap_radius，环形本底中值）
+  #       → 下载/读缓存天区星表(VizieR II/293) → WCS 匹配 → 逐图拟合测光零点 ZP
+  #       → m_true = -2.5*log10(孔径流量) + ZP → 按 m_true 分档。
+  #       ⚠ 不要用 DAOStarFinder 的 flux/mag 列：其定义是「卷积峰密度 ÷ 有效检测阈值」
+  #         （threshold_eff = threshold × kernel.relerr，threshold = detection_threshold × bg_rms），
+  #         是阈值归一化的检测统计量（∝ 1/bg_rms），且不含孔径改正，跨图/跨视野不可迁移。
   # 阈值在 N131 上标定（复现现行掩膜 99.8%）。
   #   m_true < mag_low   → peak_radius_high (45)
   #   mag_low ≤ m_true < mag_high → peak_radius_mid (10)
@@ -115,7 +119,11 @@ preprocess:
   photocal: false          # true 时启用（优先级高于 peak_sigma_*/peak_threshold_*）
   mag_low: 4.75
   mag_high: 5.80
-  catalog_min_matches: 5   # 匹配数低于此值 → 回退解析零点 ZP0-2.5log10(bg_rms)
+  catalog_min_matches: 5   # 星表匹配对数 <5 → 回退固定零点 ZP0_APERTURE=15.420（无逐图信息）
+  # 定标孔径口径（像素）—— 下列三键改动后 ZP0_APERTURE 须重新标定
+  photocal_ap_radius: 3.0  # 孔径半径（≈ FWHM）
+  photocal_ann_in: 6.0     # 本底环内半径
+  photocal_ann_out: 9.0    # 本底环外半径
   # catalog_dir: null      # 默认 <output_dir>/catalogs
 
   # 亮度分档阈值（绝对，MJy/sr）—— 旧口径，仅在未启用相对口径时生效
