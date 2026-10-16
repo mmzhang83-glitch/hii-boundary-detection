@@ -43,6 +43,25 @@ ANNULUS_OUT_PX = 9.0           # 本底环外半径（像素）
 ZP0_APERTURE = 15.420
 MATCH_RADIUS_PX = 2.0          # 检出 ↔ 星表 匹配半径（像素）
 
+# ---------------------------------------------------------------------------
+# 展源剔除（形态判据，DAO 检出侧）
+# ---------------------------------------------------------------------------
+# 依据：`work_spitzer/runs/2026-10-14-n131-morphology/`。在 N131 上以
+# 「星表匹配 = 点源 / 未匹配 = 展源候选」作参照，`g_fwhm`（径向面亮度曲线的
+# 高斯拟合 FWHM）与 `ee_ratio`（= ee_3/ee_12）的分离度 AUC 分别为 0.953 / 0.956
+# （未匹配中位 16.9 px vs 匹配 3.4 px；ee_ratio 0.12 vs 0.72）。
+# 阈值沿革（测试见 runs/2026-10-14-extended-reject）：
+#   v1  ee_ratio < 0.20             → N131 剔 39（未匹配 18 / 匹配 21）
+#   v2  或 r_ee50 > 5（已停用）      → N131 剔 69（未匹配 18 / 匹配 51）—— 误伤大
+#   v3  ee_ratio < 0.25（当前）      → N131 剔 49（未匹配 18 / 匹配 31）
+# 选 0.25 是为了把 N113 弧上亮结（ee_ratio 0.2177，擦边未过 0.20）纳入。
+# ⚠ 只作用于 DAO 检出（Step 3 bright_mask / Step 8b refine）；`wavelet_mask`
+#   分支产生的“碎片拼成 filament”形态一律拦不住 —— 那部分待后续处理。
+EXT_REJECT_G_FWHM = 5.0        # 高斯拟合 FWHM 超过此值（像素）
+EXT_REJECT_EE_RATIO = 0.25     # 且 ee_ratio 低于此值 → 判为展源
+EXT_REJECT_R_EE50 = None       # 可选：r_ee50 超过此值也判为展源（默认 None = 停用）
+EXT_REJECT_RADIUS = 2.0        # 被判为展源的源只给这个最小半径（保住星核、放开展源）
+
 
 def _load_glimpse_catalog(header, catalog_dir, name, shape=None):
     """读或下载 VizieR II/293（GLIMPSE I）天区星表，返回 (Table, cache_path)。命中缓存则不联网。"""
@@ -125,6 +144,64 @@ def _plot_photocal(fig_path, m_cal, m_cat, res, good, zp, a, b, info, name):
     fig.tight_layout()
     fig.savefig(str(fig_path), dpi=140, bbox_inches="tight")
     plt.close(fig)
+
+
+def _reject_extended_sources(data, x, y, *, g_fwhm_max=EXT_REJECT_G_FWHM,
+                             ee_ratio_max=EXT_REJECT_EE_RATIO,
+                             r_ee50_min=EXT_REJECT_R_EE50, radii=None):
+    """形态判据：``g_fwhm`` 大 **且**（``ee_ratio`` 低 **或** ``r_ee50`` 大）⇒ 展源。
+
+    - `g_fwhm_max` 为 ``None`` → 不用该条件；
+    - `ee_ratio_max` / `r_ee50_min` 为 ``None`` → 不用该子条件（二者至少留一个）。
+    - 任一必要量非有限（拟合失败/靠边）时**保守地不判**为展源。
+
+    返回 ``(is_extended, info)``。测剖面用 ``py/source_morphology.py``。
+
+    ⚠ 只能作用于**有点位可测**的检出（DAO 检出）；`wavelet_mask` 那种
+    “许多小连通域拼成长条”的形态不在此覆盖范围内。
+    """
+    n = len(x)
+    info = {"n_input": int(n), "n_measured": 0, "n_rejected": 0, "n_failed": int(n),
+            "g_fwhm_max": None if g_fwhm_max is None else float(g_fwhm_max),
+            "ee_ratio_max": None if ee_ratio_max is None else float(ee_ratio_max),
+            "r_ee50_min": None if r_ee50_min is None else float(r_ee50_min),
+            "rejected_xy": [], "rejected_g_fwhm": [], "rejected_ee_ratio": [],
+            "rejected_r_ee50": [], "rejected_by": []}
+    if n == 0:
+        return np.zeros(0, dtype=bool), info
+    try:
+        from source_morphology import measure_source_morphology
+    except ImportError as exc:                       # 缺模块 → 优雅跳过
+        logger.warning("展源剔除：无法导入 source_morphology（%s）→ 跳过", exc)
+        info["skipped"] = "import_failed"
+        return np.zeros(n, dtype=bool), info
+
+    tbl = measure_source_morphology(
+        data, np.column_stack([np.asarray(x, float), np.asarray(y, float)]),
+        **({} if radii is None else {"radii": radii}))
+    g = np.asarray(tbl["g_fwhm"], float)
+    er = np.asarray(tbl["ee_ratio"], float)
+    r50 = np.asarray(tbl["r_ee50"], float)
+    info["n_measured"] = int(np.sum(np.asarray(tbl["ok"], bool)))
+    info["n_failed"] = int(n - info["n_measured"])
+
+    cond_size = np.ones(n, dtype=bool) if g_fwhm_max is None else (
+        np.isfinite(g) & (g > g_fwhm_max))
+    sub_er = (np.zeros(n, dtype=bool) if ee_ratio_max is None else
+              (np.isfinite(er) & (er < ee_ratio_max)))
+    sub_r50 = (np.zeros(n, dtype=bool) if r_ee50_min is None else
+               (np.isfinite(r50) & (r50 > r_ee50_min)))
+    is_ext = cond_size & (sub_er | sub_r50)
+    idx = np.where(is_ext)[0]
+    info["n_rejected"] = int(len(idx))
+    info["n_rejected_by_ee_ratio"] = int((is_ext & sub_er & ~sub_r50).sum())
+    info["n_rejected_by_r_ee50"] = int((is_ext & sub_r50 & ~sub_er).sum())
+    info["n_rejected_by_both"] = int((is_ext & sub_er & sub_r50).sum())
+    info["rejected_xy"] = [[round(float(x[i]), 1), round(float(y[i]), 1)] for i in idx]
+    info["rejected_g_fwhm"] = [round(float(g[i]), 2) for i in idx]
+    info["rejected_ee_ratio"] = [round(float(er[i]), 3) for i in idx]
+    info["rejected_r_ee50"] = [round(float(r50[i]), 2) for i in idx]
+    return is_ext, info
 
 
 def _aperture_photometry(data, x, y, ap_radius=APERTURE_RADIUS_PX,
@@ -279,6 +356,11 @@ def preprocess_glimpse_image(
     photocal_ap_radius: float = APERTURE_RADIUS_PX,
     photocal_ann_in: float = ANNULUS_IN_PX,
     photocal_ann_out: float = ANNULUS_OUT_PX,
+    extended_reject: bool = False,
+    extended_reject_gfwhm: float = EXT_REJECT_G_FWHM,
+    extended_reject_ee_ratio: float = EXT_REJECT_EE_RATIO,
+    extended_reject_r_ee50: float = EXT_REJECT_R_EE50,
+    extended_reject_radius: float = EXT_REJECT_RADIUS,
     peak_radius_low: float = 5.0,
     peak_radius_mid: float = 10.0,
     peak_radius_high: float = 40.0,
@@ -445,6 +527,7 @@ def preprocess_glimpse_image(
     stars = finder(work_data - median_bg)
     bright_mask = np.zeros(work_data.shape, dtype=bool)
     _photocal_info = None
+    _ext_info = None
     if stars is not None and len(stars) > 0:
         xs = np.round(stars['xcentroid']).astype(int)
         ys = np.round(stars['ycentroid']).astype(int)
@@ -511,6 +594,27 @@ def preprocess_glimpse_image(
             n_low = int(np.sum(s_peak < t_lo))
             n_mid = int(np.sum((s_peak >= t_lo) & (s_peak < t_hi)))
             n_high = int(np.sum(s_peak >= t_hi))
+
+        # ── 展源剔除（形态判据；仅作用于 DAO 检出，见 EXT_REJECT_* 注释）──
+        if extended_reject:
+            is_ext, _ext_step3 = _reject_extended_sources(
+                work_data, np.asarray(stars['xcentroid'], float),
+                np.asarray(stars['ycentroid'], float),
+                g_fwhm_max=extended_reject_gfwhm,
+                ee_ratio_max=extended_reject_ee_ratio,
+                r_ee50_min=extended_reject_r_ee50)
+            _ext_info = {"step3": _ext_step3}
+            if is_ext.any():
+                radii = np.asarray(radii, dtype=float).copy()
+                radii[is_ext] = extended_reject_radius
+                radii = np.clip(radii, bright_mask_radius_min,
+                                bright_mask_radius_max).astype(int)
+                logger.info(
+                    "展源剔除：%d/%d 个 DAO 检出判为展源"
+                    "（g_fwhm>%s 且 [ee_ratio<%s 或 r_ee50>%s]） → 半径降为 %.0f px",
+                    int(is_ext.sum()), len(xs), extended_reject_gfwhm,
+                    extended_reject_ee_ratio, extended_reject_r_ee50,
+                    extended_reject_radius)
 
         for xc, yc, r in zip(xs, ys, radii):
             if 0 <= yc < work_data.shape[0] and 0 <= xc < work_data.shape[1]:
@@ -695,6 +799,20 @@ def preprocess_glimpse_image(
             ys = np.round(refine_stars['ycentroid']).astype(int)
             # All refine sources get the same fixed radius
             radii = np.full(len(xs), refine_radius, dtype=float)
+            # ── 展源剔除（refine 侧）：在**未清理**的 original_work 上测形态 ──
+            if extended_reject:
+                is_ext_r, _ext_r = _reject_extended_sources(
+                    original_work, np.asarray(refine_stars['xcentroid'], float),
+                    np.asarray(refine_stars['ycentroid'], float),
+                    g_fwhm_max=extended_reject_gfwhm,
+                    ee_ratio_max=extended_reject_ee_ratio,
+                    r_ee50_min=extended_reject_r_ee50)
+                _ext_info = dict(_ext_info or {}, refine=_ext_r)
+                if is_ext_r.any():
+                    radii[is_ext_r] = extended_reject_radius
+                    logger.info(
+                        "展源剔除(refine)：%d/%d 个新增源判为展源 → 半径降为 %.0f px",
+                        int(is_ext_r.sum()), len(xs), extended_reject_radius)
             radii = np.clip(
                 radii, bright_mask_radius_min, bright_mask_radius_max,
             ).astype(int)
@@ -806,6 +924,7 @@ def preprocess_glimpse_image(
         "precleaned_work": filled_work,
         "scales": coeffs.data,  # w1..wN, cN
         "photocal": _photocal_info,
+        "extended_reject": _ext_info,
     }
 
 
@@ -877,6 +996,11 @@ def _load_preprocess_config(
         "photocal_ap_radius": "photocal_ap_radius",
         "photocal_ann_in": "photocal_ann_in",
         "photocal_ann_out": "photocal_ann_out",
+        "extended_reject": "extended_reject",
+        "extended_reject_gfwhm": "extended_reject_gfwhm",
+        "extended_reject_ee_ratio": "extended_reject_ee_ratio",
+        "extended_reject_r_ee50": "extended_reject_r_ee50",
+        "extended_reject_radius": "extended_reject_radius",
         "peak_radius_low": "peak_radius_low",
         "peak_radius_mid": "peak_radius_mid",
         "peak_radius_high": "peak_radius_high",
@@ -1079,6 +1203,7 @@ def preprocess_single_bubble(
         "name": name,
         "n_sources": result["n_sources"],
         "photocal": result.get("photocal"),
+        "extended_reject": result.get("extended_reject"),
         "sigma_mean": float(sigma_map.mean()),
         "sigma_median": float(np.median(sigma_map)),
         "elapsed_sec": elapsed,
