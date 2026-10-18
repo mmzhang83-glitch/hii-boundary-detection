@@ -62,6 +62,17 @@ EXT_REJECT_EE_RATIO = 0.25     # 且 ee_ratio 低于此值 → 判为展源
 EXT_REJECT_R_EE50 = None       # 可选：r_ee50 超过此值也判为展源（默认 None = 停用）
 EXT_REJECT_RADIUS = 2.0        # 被判为展源的源只给这个最小半径（保住星核、放开展源）
 
+# wavelet 侧（DBSCAN 聚类 + elongation）
+WV_REJECT_EPS = 2.0            # DBSCAN 邻域距离（像素）
+WV_REJECT_MIN_SAMPLES = 3      # DBSCAN 密度门槛
+WV_REJECT_EE_RATIO = 0.276     # segment 中心集中度 ee_ratio 低于此值 → 判为展源
+# 依据：runs/2026-10-16-wavelet-dbscan/ —— 以星表匹配作真值
+# （matched=点源类 / unmatched=展源类，N131 5981 段 + N113 76 段），
+# ee_ratio 的 AUC = 0.185（点源类中位 0.550 vs 展源类 0.179）；
+# 阈值 0.276：N113 弧区丝 11/11 全召回（100%），N131 点源类误剔 31.2%。
+# 对比过 elongation（AUC 0.819，但 100% 召回需 45.3% 误剔）、g_fwhm（0.570）、
+# area（0.327）等 21 个参数，ee_ratio 在「100% 召回」约束下误伤最小。
+
 
 def _load_glimpse_catalog(header, catalog_dir, name, shape=None):
     """读或下载 VizieR II/293（GLIMPSE I）天区星表，返回 (Table, cache_path)。命中缓存则不联网。"""
@@ -356,11 +367,15 @@ def preprocess_glimpse_image(
     photocal_ap_radius: float = APERTURE_RADIUS_PX,
     photocal_ann_in: float = ANNULUS_IN_PX,
     photocal_ann_out: float = ANNULUS_OUT_PX,
-    extended_reject: bool = False,
+    extended_reject: bool = True,
     extended_reject_gfwhm: float = EXT_REJECT_G_FWHM,
     extended_reject_ee_ratio: float = EXT_REJECT_EE_RATIO,
     extended_reject_r_ee50: float = EXT_REJECT_R_EE50,
     extended_reject_radius: float = EXT_REJECT_RADIUS,
+    wavelet_reject: bool = True,
+    wavelet_reject_eps: float = WV_REJECT_EPS,
+    wavelet_reject_min_samples: int = WV_REJECT_MIN_SAMPLES,
+    wavelet_reject_ee_ratio: float = WV_REJECT_EE_RATIO,
     peak_radius_low: float = 5.0,
     peak_radius_mid: float = 10.0,
     peak_radius_high: float = 40.0,
@@ -528,6 +543,7 @@ def preprocess_glimpse_image(
     bright_mask = np.zeros(work_data.shape, dtype=bool)
     _photocal_info = None
     _ext_info = None
+    spared_mask = None                                  # Step 7b 填充：wavelet 剔除的保护像素
     if stars is not None and len(stars) > 0:
         xs = np.round(stars['xcentroid']).astype(int)
         ys = np.round(stars['ycentroid']).astype(int)
@@ -713,6 +729,61 @@ def preprocess_glimpse_image(
             np.ones_like(candidates_wavelet, dtype=np.int32), labeled_w, label_ids_w,
         )
         wavelet_mask = np.isin(labeled_w, label_ids_w[areas_w <= max_area])
+
+        # ── Step 7b: wavelet 侧展源剔除（DBSCAN 聚类 + elongation 判据）──
+        # 背景：N113 的 mask 82.5% 来自本分支 —— 候选被 σ_local 的自适应行为
+        # 切成 ≤max_area 的碎片，在并集里拼成 filament；碎片尺度与点源重叠，
+        # 逐碎片无法区分。因此把候选像素**打散**后用 DBSCAN 密度聚类重组为
+        # segment，再用 photutils.segmentation.SourceCatalog 直接从 segment
+        # 像素分布测 elongation（长短轴比），≥阈值者判为展源、整个 segment
+        # 不参与掩膜。孤立候选（noise）不在任何 segment 内 → 保留原行为。
+        # 依据：runs/2026-10-16-wavelet-dbscan/（elongation AUC 0.819；
+        # 工作点 1.69：N113 召回 80% / N131 误剔 30.6%）。
+        if wavelet_reject and wavelet_mask.any():
+            from sklearn.cluster import DBSCAN
+            from photutils.segmentation import SourceCatalog, SegmentationImage
+
+            wys_w, wxs_w = np.where(wavelet_mask)
+            pts_w = np.column_stack([wxs_w, wys_w]).astype(float)
+            lab_w = DBSCAN(eps=wavelet_reject_eps,
+                           min_samples=wavelet_reject_min_samples).fit(pts_w).labels_
+            n_seg_w = len(set(lab_w)) - (1 if -1 in lab_w else 0)
+            seg_img_w = np.zeros(wavelet_mask.shape, dtype=np.int32)
+            for k in range(n_seg_w):
+                pts_k = lab_w == k
+                seg_img_w[wys_w[pts_k].astype(int),
+                          wxs_w[pts_k].astype(int)] = k + 1
+            cat_w = SourceCatalog(original_work, SegmentationImage(seg_img_w))
+            com_w = np.asarray(ndimage.center_of_mass(seg_img_w > 0, seg_img_w,
+                                                      np.arange(1, n_seg_w + 1)))
+            from source_morphology import measure_source_morphology as _msm
+            prof_w = _msm(original_work, np.column_stack([com_w[:, 1], com_w[:, 0]]))
+            ee_w = np.asarray(prof_w["ee_ratio"], float)
+            ok_w = np.asarray(prof_w["ok"], bool)
+
+            drop_ids = np.where(ok_w & np.isfinite(ee_w)
+                                & (ee_w < wavelet_reject_ee_ratio))[0] + 1
+            info_w = dict(
+                n_candidates=int(wavelet_mask.sum()),
+                eps=float(wavelet_reject_eps),
+                min_samples=int(wavelet_reject_min_samples),
+                ee_ratio_threshold=float(wavelet_reject_ee_ratio),
+                n_segments=int(n_seg_w), n_noise_px=int(np.sum(lab_w == -1)),
+                n_measured=int(ok_w.sum()),
+                n_rejected=int(len(drop_ids)), dropped_px=0,
+                rejected_ee_ratio=[round(float(ee_w[i - 1]), 3)
+                                   for i in drop_ids])
+            if len(drop_ids):
+                drop_m = np.isin(seg_img_w, drop_ids)
+                info_w["dropped_px"] = int(drop_m.sum())
+                wavelet_mask = wavelet_mask & ~drop_m
+                spared_mask = drop_m.copy()   # 保护：refine 不得在其上重新加掩膜
+                logger.info(
+                    "展源剔除(wavelet)：DBSCAN %d segment，%d 个 ee_ratio<%.2f "
+                    "→ 去除 %d px",
+                    n_seg_w, len(drop_ids), wavelet_reject_ee_ratio,
+                    info_w["dropped_px"])
+            _ext_info = dict(_ext_info or {}, wavelet=info_w)
     else:
         wavelet_mask = np.zeros(work_data.shape, dtype=bool)
         n_labels_w = 0
@@ -822,7 +893,10 @@ def preprocess_glimpse_image(
                     rr = np.sqrt((xx - xc)**2 + (yy - yc)**2)
                     refine_mask |= rr <= r
         # Only keep sources NOT already in mask
-        new_mask = refine_mask & ~point_source_mask
+        # 保护像素：wavelet 侧判定为延展而刻意保留的结构，
+        # 不得被 refine 重新当作 «残留源» 掩掉（否则剔除被部分抵消）。
+        prot = spared_mask if spared_mask is not None else np.zeros_like(refine_mask, dtype=bool)
+        new_mask = refine_mask & ~point_source_mask & ~prot
         if new_mask.any():
             point_source_mask |= new_mask
             # Re-inpaint: start from pre-cleaned work_data
@@ -1001,6 +1075,10 @@ def _load_preprocess_config(
         "extended_reject_ee_ratio": "extended_reject_ee_ratio",
         "extended_reject_r_ee50": "extended_reject_r_ee50",
         "extended_reject_radius": "extended_reject_radius",
+        "wavelet_reject": "wavelet_reject",
+        "wavelet_reject_eps": "wavelet_reject_eps",
+        "wavelet_reject_min_samples": "wavelet_reject_min_samples",
+        "wavelet_reject_ee_ratio": "wavelet_reject_ee_ratio",
         "peak_radius_low": "peak_radius_low",
         "peak_radius_mid": "peak_radius_mid",
         "peak_radius_high": "peak_radius_high",

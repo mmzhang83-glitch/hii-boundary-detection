@@ -117,6 +117,23 @@ preprocess:
   #   m_true ≥ mag_high  → peak_radius_low  (5)
   # 星表缓存：<output_dir>/catalogs/{name}_II293.ecsv；命中缓存不联网。
   photocal: false          # true 时启用（优先级高于 peak_sigma_*/peak_threshold_*）
+
+  # ---- 展源剔除（2026-10-16 起默认启用）----
+  # DAO 侧（Step 3/8b）：检出后测剖面，g_fwhm>gfwhm 且 ee_ratio<eratio → 判为展源，
+  #   半径降为 extended_reject_radius（保住星核、放开展源）。
+  # wavelet 侧（Step 7b）：候选像素 DBSCAN(eps,min_samples) 聚类成 segment，
+  #   质心处 ee_ratio<eratio → 判为展源，整个 segment 不参与掩膜；
+  #   被剔像素登记为保护像素，refine 不得重新掩膜。
+  # 依据与验证：work_spitzer/runs/2026-10-16-wavelet-dbscan/、
+  #             runs/2026-10-16-extended-reject/（N131 回归 bootstrap=100）。
+  extended_reject: true
+  extended_reject_gfwhm: 5.0
+  extended_reject_ee_ratio: 0.25
+  extended_reject_radius: 2.0
+  wavelet_reject: true
+  wavelet_reject_eps: 2.0
+  wavelet_reject_min_samples: 3
+  wavelet_reject_ee_ratio: 0.276
   mag_low: 4.75
   mag_high: 5.80
   catalog_min_matches: 5   # 星表匹配对数 <5 → 回退固定零点 ZP0_APERTURE=15.420（无逐图信息）
