@@ -101,6 +101,13 @@ def _resolve_version(explicit_version=None):
     return '0.1.0'
 
 
+def _sanitize_version(v):
+    """PEP 440 清洗：保留前导数字段（'1-submitted' -> '1'），否则 '0.1.0'。"""
+    import re as _re
+    m = _re.match(r'^(\d+(?:\.\d+)*)', v)
+    return m.group(1) if m else '0.1.0'
+
+
 # --- File Operations ---
 
 def _copy_source_files():
@@ -373,7 +380,7 @@ def main():
             print(f'cleaned: {setup_py}')
 
     # Version
-    version = _resolve_version(args.version)
+    version = _sanitize_version(_resolve_version(args.version))
     print(f'version: {version}')
 
     # Build core
