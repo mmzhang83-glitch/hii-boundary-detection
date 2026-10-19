@@ -61,6 +61,8 @@ EXT_REJECT_G_FWHM = 5.0        # 高斯拟合 FWHM 超过此值（像素）
 EXT_REJECT_EE_RATIO = 0.25     # 且 ee_ratio 低于此值 → 判为展源
 EXT_REJECT_R_EE50 = None       # 可选：r_ee50 超过此值也判为展源（默认 None = 停用）
 EXT_REJECT_RADIUS = 2.0        # 被判为展源的源只给这个最小半径（保住星核、放开展源）
+EXT_BRIGHT_OVERLAP = 0.5     # 展源候选与亮星盘并集重叠比例 ≥ 此值 → 豁免剔除（≤0 = 关闭）
+RING_HOLE_MIN = 9            # 环状连通域填补：洞像素 ≥ 此值且与 refine 盘重叠 → 填实（≤0 = 关闭）
 
 # wavelet 侧（DBSCAN 聚类 + elongation）
 WV_REJECT_EPS = 2.0            # DBSCAN 邻域距离（像素）
@@ -213,6 +215,105 @@ def _reject_extended_sources(data, x, y, *, g_fwhm_max=EXT_REJECT_G_FWHM,
     info["rejected_ee_ratio"] = [round(float(er[i]), 3) for i in idx]
     info["rejected_r_ee50"] = [round(float(r50[i]), 2) for i in idx]
     return is_ext, info
+
+
+def _disk_union_mask(disks, shape, exclude=None):
+    """构建亮星盘并集 bool mask。
+
+    Parameters
+    ----------
+    disks : list of (xc, yc, r)
+        亮星盘集合（图像坐标，xc=列、yc=行）。
+    shape : tuple
+        输出 mask 形状 (ny, nx)。
+    exclude : list of int or None
+        排除的 disks 索引（Step 3：排除候选自身的盘）。
+
+    Returns
+    -------
+    union : bool ndarray
+    """
+    keep = [i for i in range(len(disks))
+            if exclude is None or i not in set(exclude)]
+    union = np.zeros(shape, dtype=bool)
+    if not keep:
+        return union
+    yy, xx = np.mgrid[:shape[0], :shape[1]]
+    for i in keep:
+        xc, yc, r = disks[i]
+        union |= (xx - xc) ** 2 + (yy - yc) ** 2 <= r * r
+    return union
+
+
+def _disk_overlap_fractions(obj_masks, disks, exclude=None):
+    """计算每个对象（bool mask）与亮星盘并集的重叠比例 |O∩D|/|O|。
+
+    Parameters
+    ----------
+    obj_masks : list of bool ndarray
+        候选对象的像素掩膜。
+    disks : list of (xc, yc, r)
+        亮星盘集合（图像坐标，xc=列、yc=行）。
+    exclude : list of int or None
+        构建 Disk 并集时排除的 disks 索引（Step 3：排除候选自身的盘，
+        否则候选必然被自身盘完全覆盖 → 豁免判定失效）。
+
+    Returns
+    -------
+    fracs : ndarray of float
+        每个对象的重叠比例；空对象记 0.0。
+    """
+    if not disks:
+        return np.zeros(len(obj_masks), dtype=float)
+    keep = [i for i in range(len(disks))
+            if exclude is None or i not in set(exclude)]
+    if not keep:
+        return np.zeros(len(obj_masks), dtype=float)
+    union = _disk_union_mask(disks, obj_masks[0].shape, exclude=exclude)
+    fracs = np.zeros(len(obj_masks), dtype=float)
+    for j, m in enumerate(obj_masks):
+        n = int(m.sum())
+        fracs[j] = float((m & union).sum()) / n if n else 0.0
+    return fracs
+
+
+def _fill_rings(point_source_mask, refine_disks_union, ring_hole_min):
+    """环状连通域填补：被 refine 盘压住的掩膜洞填实。
+
+    背景：wavelet 7b 判展源剔除 + ``spared_mask`` 保护会刺穿 refine 圆盘
+    （「wavelet 判展源 vs refine 判点源」分歧时保护以刺孔方式裁决），
+    形成环形掩膜 artifact。本函数把满足以下条件的洞填实：
+
+    - 洞像素数 ≥ ``ring_hole_min``（≤0 = 关闭）；
+    - 洞与 refine 圆盘并集 ``refine_disks_union`` 重叠
+      （即 refine 确实在洞上有盘，保护把盘心剬掉了）。
+
+    纯 wavelet 壳层小洞（无 refine 盘压洞）不填，保持原有「盖皮不盖纺」行为。
+
+    Returns
+    -------
+    (mask, n_filled, filled_px) : (ndarray, int, int)
+        填补后的掩膜（输入不变，返回副本）、填实的洞数、填补像素总数。
+    """
+    mask = np.array(point_source_mask, dtype=bool, copy=True)
+    if ring_hole_min is None or ring_hole_min <= 0:
+        return mask, 0, 0
+    if refine_disks_union is None or not refine_disks_union.any():
+        return mask, 0, 0
+    filled = ndimage.binary_fill_holes(mask)
+    holes = filled & ~mask
+    if not holes.any():
+        return mask, 0, 0
+    lab_h, n_h = ndimage.label(holes)
+    n_filled = 0
+    filled_px = 0
+    for i in range(1, n_h + 1):
+        hole = lab_h == i
+        if hole.sum() >= ring_hole_min and (hole & refine_disks_union).any():
+            mask |= hole
+            n_filled += 1
+            filled_px += int(hole.sum())
+    return mask, n_filled, filled_px
 
 
 def _aperture_photometry(data, x, y, ap_radius=APERTURE_RADIUS_PX,
@@ -372,6 +473,7 @@ def preprocess_glimpse_image(
     extended_reject_ee_ratio: float = EXT_REJECT_EE_RATIO,
     extended_reject_r_ee50: float = EXT_REJECT_R_EE50,
     extended_reject_radius: float = EXT_REJECT_RADIUS,
+    ext_reject_bright_overlap: float = EXT_BRIGHT_OVERLAP,
     wavelet_reject: bool = True,
     wavelet_reject_eps: float = WV_REJECT_EPS,
     wavelet_reject_min_samples: int = WV_REJECT_MIN_SAMPLES,
@@ -390,6 +492,7 @@ def preprocess_glimpse_image(
     inpaint_lambda_w2: float = 0.3,
     n_refine_iters: int = 1,
     refine_detection_threshold: float = 2.5,
+    ring_hole_min: int = RING_HOLE_MIN,
     debug_scales: bool = True,
     output_dir: str | Path | None = None,
     debug_prefix: str | None = None,
@@ -544,6 +647,7 @@ def preprocess_glimpse_image(
     _photocal_info = None
     _ext_info = None
     spared_mask = None                                  # Step 7b 填充：wavelet 剔除的保护像素
+    bright_disks = None                                 # Step 3 填充：亮星盘 (xc,yc,r) 列表
     if stars is not None and len(stars) > 0:
         xs = np.round(stars['xcentroid']).astype(int)
         ys = np.round(stars['ycentroid']).astype(int)
@@ -611,6 +715,10 @@ def preprocess_glimpse_image(
             n_mid = int(np.sum((s_peak >= t_lo) & (s_peak < t_hi)))
             n_high = int(np.sum(s_peak >= t_hi))
 
+        # 亮星盘集合（分档半径、降级前）——供 7b/8b 豁免判定复用
+        bright_disks = [(float(x), float(y), float(r))
+                        for x, y, r in zip(xs, ys, radii)]
+
         # ── 展源剔除（形态判据；仅作用于 DAO 检出，见 EXT_REJECT_* 注释）──
         if extended_reject:
             is_ext, _ext_step3 = _reject_extended_sources(
@@ -621,16 +729,33 @@ def preprocess_glimpse_image(
                 r_ee50_min=extended_reject_r_ee50)
             _ext_info = {"step3": _ext_step3}
             if is_ext.any():
+                # 亮星盘豁免：与**其他**亮星盘并集重叠 ≥ 阈值者不剔除
+                # （排除自身盘：否则每个候选都被自身盘覆盖，豁免判定失效）
+                idx_e = np.where(is_ext)[0]
+                exempt_e = np.zeros(len(idx_e), dtype=bool)
+                if ext_reject_bright_overlap > 0 and bright_disks:
+                    yy3, xx3 = np.mgrid[:work_data.shape[0], :work_data.shape[1]]
+                    own = [(xx3 - float(xs[i])) ** 2 + (yy3 - float(ys[i])) ** 2
+                           <= float(radii[i]) ** 2 for i in idx_e]
+                    fr = _disk_overlap_fractions(own, bright_disks,
+                                                 exclude=idx_e.tolist())
+                    exempt_e = fr >= ext_reject_bright_overlap
+                exempt = np.zeros(len(xs), dtype=bool)
+                exempt[idx_e] = exempt_e
                 radii = np.asarray(radii, dtype=float).copy()
-                radii[is_ext] = extended_reject_radius
+                radii[is_ext & ~exempt] = extended_reject_radius
                 radii = np.clip(radii, bright_mask_radius_min,
                                 bright_mask_radius_max).astype(int)
                 logger.info(
                     "展源剔除：%d/%d 个 DAO 检出判为展源"
-                    "（g_fwhm>%s 且 [ee_ratio<%s 或 r_ee50>%s]） → 半径降为 %.0f px",
+                    "（g_fwhm>%s 且 [ee_ratio<%s 或 r_ee50>%s]） → 半径降为 %.0f px%s",
                     int(is_ext.sum()), len(xs), extended_reject_gfwhm,
                     extended_reject_ee_ratio, extended_reject_r_ee50,
-                    extended_reject_radius)
+                    extended_reject_radius,
+                    f"，亮星盘豁免 {int(exempt_e.sum())} 个"
+                    if exempt_e.any() else "")
+                if exempt_e.any() and _ext_info is not None:
+                    _ext_info["step3"]["n_exempted"] = int(exempt_e.sum())
 
         for xc, yc, r in zip(xs, ys, radii):
             if 0 <= yc < work_data.shape[0] and 0 <= xc < work_data.shape[1]:
@@ -774,15 +899,41 @@ def preprocess_glimpse_image(
                 rejected_ee_ratio=[round(float(ee_w[i - 1]), 3)
                                    for i in drop_ids])
             if len(drop_ids):
-                drop_m = np.isin(seg_img_w, drop_ids)
+                # 亮星盘豁免：与亮星盘并集重叠 ≥ 阈值的 segment 整段不剔除、
+                # 也不登记 spared_mask（它们属于亮星系统，refine 应正常掩膜）
+                exempt_ids, rej_ids = [], []
+                if ext_reject_bright_overlap > 0 and bright_disks:
+                    # 逐 segment 计算重叠：只物化一个全图临时 mask，
+                    # 避免 n_segments 个全图 bool mask 一次性物化导致 OOM
+                    # （N81 2685² 单 mask 7.2 MB × n_rejected≈5250 ≈ 38 GB）
+                    union = _disk_union_mask(bright_disks, seg_img_w.shape)
+                    fr = np.zeros(len(drop_ids))
+                    for k, i in enumerate(drop_ids):
+                        m = seg_img_w == i
+                        n = int(m.sum())
+                        fr[k] = float((m & union).sum()) / n if n else 0.0
+                    for k, i in enumerate(drop_ids):
+                        (exempt_ids if fr[k] >= ext_reject_bright_overlap
+                         else rej_ids).append(int(i))
+                    info_w["n_exempted"] = len(exempt_ids)
+                    info_w["exempted_overlap"] = [
+                        round(float(f), 3)
+                        for f, i in zip(fr, drop_ids)
+                        if int(i) in exempt_ids]
+                else:
+                    rej_ids = [int(i) for i in drop_ids]
+                drop_m = (np.isin(seg_img_w, rej_ids)
+                          if rej_ids else np.zeros_like(seg_img_w, dtype=bool))
                 info_w["dropped_px"] = int(drop_m.sum())
                 wavelet_mask = wavelet_mask & ~drop_m
                 spared_mask = drop_m.copy()   # 保护：refine 不得在其上重新加掩膜
                 logger.info(
                     "展源剔除(wavelet)：DBSCAN %d segment，%d 个 ee_ratio<%.2f "
-                    "→ 去除 %d px",
+                    "→ 去除 %d px%s",
                     n_seg_w, len(drop_ids), wavelet_reject_ee_ratio,
-                    info_w["dropped_px"])
+                    info_w["dropped_px"],
+                    f"，亮星盘豁免 {len(exempt_ids)} segment"
+                    if exempt_ids else "")
             _ext_info = dict(_ext_info or {}, wavelet=info_w)
     else:
         wavelet_mask = np.zeros(work_data.shape, dtype=bool)
@@ -852,6 +1003,31 @@ def preprocess_glimpse_image(
         filled_work[np.isnan(filled_work)] = bg[np.isnan(filled_work)]
 
     # ── Step 8b: refine — re-run DAOStarFinder on cleaned, catch residuals ──
+    def _reinflate(mask_full):
+        """从 pre-cleaned work_data 对给定掩膜重建 filled_work（re-inpaint）。
+
+        refine 新增源后与环状填补后共用同一逻辑（DRY）；
+        n_inpaint_iters>0 走小波软阈值迭代，否则中值滤波回填。
+        """
+        fw = work_data.copy()
+        if n_inpaint_iters > 0:
+            for it in range(n_inpaint_iters):
+                coeffs_inp = transform(fw, level=n_scales)
+                # Proportional lambda: remove fixed fraction of |w1|/|w2| per iteration
+                lam1 = inpaint_lambda_w1 * np.abs(coeffs_inp.data[0])
+                lam2 = inpaint_lambda_w2 * np.abs(coeffs_inp.data[1])
+                coeffs_inp.data[0] = _soft_threshold(coeffs_inp.data[0], lam1)
+                coeffs_inp.data[1] = _soft_threshold(coeffs_inp.data[1], lam2)
+                reconstructed = coeffs_inp.data.sum(axis=0)
+                fw[mask_full] = reconstructed[mask_full]
+        else:
+            fw[mask_full] = np.nan
+            bg_f = ndimage.median_filter(
+                np.nan_to_num(fw, nan=np.nanmedian(fw)), size=9)
+            fw[np.isnan(fw)] = bg_f[np.isnan(fw)]
+        return fw
+
+    refine_disks_union = np.zeros(work_data.shape, dtype=bool)
     for refine_iter in range(n_refine_iters):
         # Run DAOStarFinder on current cleaned image (revert offset for detection)
         clean_detect = filled_work - offset if shifted else filled_work.copy()
@@ -880,10 +1056,27 @@ def preprocess_glimpse_image(
                     r_ee50_min=extended_reject_r_ee50)
                 _ext_info = dict(_ext_info or {}, refine=_ext_r)
                 if is_ext_r.any():
-                    radii[is_ext_r] = extended_reject_radius
+                    # 亮星盘豁免：落在 Step 3 亮星盘并集内 ≥ 阈值者不降级
+                    # （正是这类源此前造成亮源掩膜中心空洞）
+                    idx_r = np.where(is_ext_r)[0]
+                    exempt_r = np.zeros(len(idx_r), dtype=bool)
+                    if ext_reject_bright_overlap > 0 and bright_disks:
+                        yy8, xx8 = np.mgrid[:work_data.shape[0],
+                                            :work_data.shape[1]]
+                        own = [(xx8 - a) ** 2 + (yy8 - b) ** 2 <= refine_radius ** 2
+                               for a, b in zip(
+                                   np.asarray(refine_stars['xcentroid'], float)[is_ext_r],
+                                   np.asarray(refine_stars['ycentroid'], float)[is_ext_r])]
+                        fr = _disk_overlap_fractions(own, bright_disks)
+                        exempt_r = fr >= ext_reject_bright_overlap
+                        _ext_r["n_exempted"] = int(exempt_r.sum())
+                    exempt = np.zeros(len(xs), dtype=bool)
+                    exempt[idx_r] = exempt_r
+                    radii[is_ext_r & ~exempt] = extended_reject_radius
                     logger.info(
-                        "展源剔除(refine)：%d/%d 个新增源判为展源 → 半径降为 %.0f px",
-                        int(is_ext_r.sum()), len(xs), extended_reject_radius)
+                        "展源剔除(refine)：%d/%d 个新增源判为展源 → 半径降为 %.0f px%s",
+                        int(is_ext_r.sum()), len(xs), extended_reject_radius,
+                        f"，亮星盘豁免 {int(exempt_r.sum())} 个" if exempt_r.any() else "")
             radii = np.clip(
                 radii, bright_mask_radius_min, bright_mask_radius_max,
             ).astype(int)
@@ -892,6 +1085,7 @@ def preprocess_glimpse_image(
                 if 0 <= yc < refine_mask.shape[0] and 0 <= xc < refine_mask.shape[1]:
                     rr = np.sqrt((xx - xc)**2 + (yy - yc)**2)
                     refine_mask |= rr <= r
+        refine_disks_union |= refine_mask
         # Only keep sources NOT already in mask
         # 保护像素：wavelet 侧判定为延展而刻意保留的结构，
         # 不得被 refine 重新当作 «残留源» 掩掉（否则剔除被部分抵消）。
@@ -900,27 +1094,21 @@ def preprocess_glimpse_image(
         if new_mask.any():
             point_source_mask |= new_mask
             # Re-inpaint: start from pre-cleaned work_data
-            filled_work = work_data.copy()
-            if n_inpaint_iters > 0:
-                for it in range(n_inpaint_iters):
-                    coeffs_inp = transform(filled_work, level=n_scales)
-                    coeffs_inp.data[0] = _soft_threshold(
-                        coeffs_inp.data[0], inpaint_lambda_w1 * np.abs(coeffs_inp.data[0]))
-                    coeffs_inp.data[1] = _soft_threshold(
-                        coeffs_inp.data[1], inpaint_lambda_w2 * np.abs(coeffs_inp.data[1]))
-                    reconstructed = coeffs_inp.data.sum(axis=0)
-                    filled_work[point_source_mask] = reconstructed[point_source_mask]
-            else:
-                filled_work[point_source_mask] = np.nan
-                bg_f = ndimage.median_filter(
-                    np.nan_to_num(filled_work, nan=np.nanmedian(filled_work)), size=9)
-                filled_work[np.isnan(filled_work)] = bg_f[np.isnan(filled_work)]
+            filled_work = _reinflate(point_source_mask)
             logger.info("Refine %d/%d: %d new sources, %d px, re-inpainted",
                         refine_iter + 1, n_refine_iters,
                         len(refine_stars) if refine_stars is not None else 0,
                         new_mask.sum())
         else:
             logger.info("Refine %d/%d: no new sources found", refine_iter + 1, n_refine_iters)
+
+    # ── 环状连通域填补：spared_mask 刺穿的 refine 盘填实 + 补一轮 inpaint ──
+    point_source_mask, n_ring_filled, ring_fill_px = _fill_rings(
+        point_source_mask, refine_disks_union, ring_hole_min)
+    if n_ring_filled:
+        filled_work = _reinflate(point_source_mask)
+        logger.info("环状连通域填补: %d 个洞填实 (%d px)，已补 inpaint",
+                    n_ring_filled, ring_fill_px)
 
     # Re-count sources after refine
     _, n_sources = ndimage.label(point_source_mask)
@@ -999,6 +1187,7 @@ def preprocess_glimpse_image(
         "scales": coeffs.data,  # w1..wN, cN
         "photocal": _photocal_info,
         "extended_reject": _ext_info,
+        "ring_fill": {"n_filled": int(n_ring_filled), "filled_px": int(ring_fill_px)},
     }
 
 
@@ -1071,10 +1260,12 @@ def _load_preprocess_config(
         "photocal_ann_in": "photocal_ann_in",
         "photocal_ann_out": "photocal_ann_out",
         "extended_reject": "extended_reject",
+        "ring_hole_min": "ring_hole_min",
         "extended_reject_gfwhm": "extended_reject_gfwhm",
         "extended_reject_ee_ratio": "extended_reject_ee_ratio",
         "extended_reject_r_ee50": "extended_reject_r_ee50",
         "extended_reject_radius": "extended_reject_radius",
+        "ext_reject_bright_overlap": "ext_reject_bright_overlap",
         "wavelet_reject": "wavelet_reject",
         "wavelet_reject_eps": "wavelet_reject_eps",
         "wavelet_reject_min_samples": "wavelet_reject_min_samples",
@@ -1282,6 +1473,7 @@ def preprocess_single_bubble(
         "n_sources": result["n_sources"],
         "photocal": result.get("photocal"),
         "extended_reject": result.get("extended_reject"),
+        "ring_fill": result.get("ring_fill"),
         "sigma_mean": float(sigma_map.mean()),
         "sigma_median": float(np.median(sigma_map)),
         "elapsed_sec": elapsed,

@@ -134,6 +134,12 @@ preprocess:
   wavelet_reject_eps: 2.0
   wavelet_reject_min_samples: 3
   wavelet_reject_ee_ratio: 0.276
+  # ---- 环状连通域填补：掩膜中洞 ≥ 此值且与 refine 圆盘重叠 → 填实 + 补 inpaint（≤0 关闭）----
+  # 背景：spared_mask 保护会刺穿 refine 圆盘形成环形 artifact，见
+  # docs/superpowers/specs/2026-10-17-ext-reject-bright-exemption-design.md 修订节
+  ring_hole_min: 9
+  # ---- 亮星盘豁免：展源候选与亮星盘并集重叠比例 ≥ 此值 → 不剔除（≤0 = 关闭）----
+  ext_reject_bright_overlap: 0.5
   mag_low: 4.75
   mag_high: 5.80
   catalog_min_matches: 5   # 星表匹配对数 <5 → 回退固定零点 ZP0_APERTURE=15.420（无逐图信息）

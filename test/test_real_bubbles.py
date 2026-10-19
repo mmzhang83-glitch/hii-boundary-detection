@@ -335,7 +335,7 @@ def test_single_bubble(
             _yc_p = _yc_orig if _ds_info else float(yc)
             _rmax_p = _ds_info["original_rmax"] if _ds_info else rmax_pixel
             _rmin_p = result.get("rmin_final", _rmax_p * 0.05)
-            from extract_circle_boundary import manual_polar_transform
+            from boundary_detection.extract_circle_boundary import manual_polar_transform
             _n_radii = max(int(_rmax_p - _rmin_p), 20)
             _prr = np.linspace(_rmin_p, _rmax_p, _n_radii)
             _pb = manual_polar_transform(

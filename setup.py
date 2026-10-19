@@ -2,7 +2,7 @@ from setuptools import setup, find_packages
 
 setup(
     name='boundary_detection',
-    version='0.1.0',
+    version='1',
     description='HII region stable boundary detection with bootstrap uncertainty',
     packages=find_packages(),
     install_requires=[
