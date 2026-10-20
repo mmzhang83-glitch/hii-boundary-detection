@@ -62,7 +62,10 @@ EXT_REJECT_EE_RATIO = 0.25     # 且 ee_ratio 低于此值 → 判为展源
 EXT_REJECT_R_EE50 = None       # 可选：r_ee50 超过此值也判为展源（默认 None = 停用）
 EXT_REJECT_RADIUS = 2.0        # 被判为展源的源只给这个最小半径（保住星核、放开展源）
 EXT_BRIGHT_OVERLAP = 0.5     # 展源候选与亮星盘并集重叠比例 ≥ 此值 → 豁免剔除（≤0 = 关闭）
-RING_HOLE_MIN = 9            # 环状连通域填补：洞像素 ≥ 此值且与 refine 盘重叠 → 填实（≤0 = 关闭）
+RING_HOLE_MIN = 9
+CATALOG_SWEEP_MAG_MAX = 11.0
+CATALOG_SWEEP_FAINT_MAG = 8.5   # 星表扫描暗档：8.0mag ≥ 此值的源用 faint 半径（≤0 = 关闭）
+CATALOG_SWEEP_FAINT_RADIUS = 3.0  # 暗档掩膜半径（px）  # 星表扫描：8.0mag ≤ 此值的 II/293 源全部盖章掩膜（<0 = 关闭）            # 环状连通域填补：洞像素 ≥ 此值且与 refine 盘重叠 → 填实（≤0 = 关闭）
 
 # wavelet 侧（DBSCAN 聚类 + elongation）
 WV_REJECT_EPS = 2.0            # DBSCAN 邻域距离（像素）
@@ -493,6 +496,9 @@ def preprocess_glimpse_image(
     n_refine_iters: int = 1,
     refine_detection_threshold: float = 2.5,
     ring_hole_min: int = RING_HOLE_MIN,
+    catalog_sweep_mag_max: float = CATALOG_SWEEP_MAG_MAX,
+    catalog_sweep_faint_mag: float = CATALOG_SWEEP_FAINT_MAG,
+    catalog_sweep_faint_radius: float = CATALOG_SWEEP_FAINT_RADIUS,
     debug_scales: bool = True,
     output_dir: str | Path | None = None,
     debug_prefix: str | None = None,
@@ -1046,7 +1052,46 @@ def preprocess_glimpse_image(
             ys = np.round(refine_stars['ycentroid']).astype(int)
             # All refine sources get the same fixed radius
             radii = np.full(len(xs), refine_radius, dtype=float)
+            # ── 星表仲裁：refine 源与 II/293 星表 WCS 匹配 <2 px → 真点源。
+            # 按星表星等分档半径，且不受 spared_mask 保护约束（保护只挡
+            # 星表外的亮结/残峰）。波折根因：wavelet 7b 对暗弱点源有 ee_ratio
+            # 假阳性（误判展源 + spared 刺孔），星表是点源真值的独立仲裁。──
+            catalog_ok = np.zeros(len(xs), dtype=bool)
+            _n_cat = 0
+            if header is not None:
+                try:
+                    from astropy.wcs import WCS as _WCS
+                    from astropy.table import Table as _Table
+                    _catdir = catalog_dir or (
+                        str(Path(output_dir) / "catalogs") if output_dir else None)
+                    _catp = (Path(_catdir) / f"{debug_prefix}_II293.ecsv"
+                             if (_catdir and debug_prefix) else None)
+                    if _catp and Path(_catp).exists():
+                        _tbl = _Table.read(_catp)
+                        _wcs = _WCS(header)
+                        _cx, _cy = _wcs.wcs_world2pix(
+                            np.asarray(_tbl['RAJ2000'], float),
+                            np.asarray(_tbl['DEJ2000'], float), 0)
+                        _mg = np.asarray(_tbl['8.0mag'], float)
+                        for _j in range(len(xs)):
+                            _d2 = (_cx - xs[_j]) ** 2 + (_cy - ys[_j]) ** 2
+                            _k = int(np.nanargmin(_d2))
+                            if _d2[_k] <= 4.0 and np.isfinite(_mg[_k]):
+                                catalog_ok[_j] = True
+                                radii[_j] = (peak_radius_high if _mg[_k] < mag_low else
+                                             peak_radius_mid if _mg[_k] < mag_high else
+                                             peak_radius_low)
+                        _n_cat = int(catalog_ok.sum())
+                        if _n_cat:
+                            logger.info("refine 星表仲裁：%d/%d 个新增源匹配 II/293 → "
+                                        "按星等分档，不受 spared 保护",
+                                        _n_cat, len(xs))
+                    else:
+                        logger.warning("refine 星表仲裁：无星表缓存 %s → 跳过", _catp)
+                except Exception as _exc:
+                    logger.warning("refine 星表仲裁失败（%s）→ 跳过", _exc)
             # ── 展源剔除（refine 侧）：在**未清理**的 original_work 上测形态 ──
+            # 星表认证源跳过形态剔除（真点源仲裁优先）。
             if extended_reject:
                 is_ext_r, _ext_r = _reject_extended_sources(
                     original_work, np.asarray(refine_stars['xcentroid'], float),
@@ -1055,6 +1100,8 @@ def preprocess_glimpse_image(
                     ee_ratio_max=extended_reject_ee_ratio,
                     r_ee50_min=extended_reject_r_ee50)
                 _ext_info = dict(_ext_info or {}, refine=_ext_r)
+                is_ext_r = is_ext_r & ~catalog_ok  # 星表认证源：真点源，仲裁优先
+                _ext_r["n_catalog"] = _n_cat
                 if is_ext_r.any():
                     # 亮星盘豁免：落在 Step 3 亮星盘并集内 ≥ 阈值者不降级
                     # （正是这类源此前造成亮源掩膜中心空洞）
@@ -1090,7 +1137,14 @@ def preprocess_glimpse_image(
         # 保护像素：wavelet 侧判定为延展而刻意保留的结构，
         # 不得被 refine 重新当作 «残留源» 掩掉（否则剔除被部分抵消）。
         prot = spared_mask if spared_mask is not None else np.zeros_like(refine_mask, dtype=bool)
-        new_mask = refine_mask & ~point_source_mask & ~prot
+        # 星表认证源的完整盘不受 spared 保护约束（真点源仲裁）
+        catalog_mask = np.zeros_like(refine_mask, dtype=bool)
+        if refine_stars is not None and len(refine_stars) and catalog_ok.any():
+            yy_c, xx_c = np.mgrid[:refine_mask.shape[0], :refine_mask.shape[1]]
+            for _j in np.where(catalog_ok)[0]:
+                catalog_mask |= (xx_c - xs[_j]) ** 2 + (yy_c - ys[_j]) ** 2 <= radii[_j] ** 2
+        new_mask = ((refine_mask & ~point_source_mask & ~prot)
+                    | (catalog_mask & ~point_source_mask))
         if new_mask.any():
             point_source_mask |= new_mask
             # Re-inpaint: start from pre-cleaned work_data
@@ -1109,6 +1163,56 @@ def preprocess_glimpse_image(
         filled_work = _reinflate(point_source_mask)
         logger.info("环状连通域填补: %d 个洞填实 (%d px)，已补 inpaint",
                     n_ring_filled, ring_fill_px)
+
+    # ── 星表扫描：II/293 点源真值直接盖章（不依赖检出器灵敏度）──
+    # 背景：DAO 两遍检测的实用灵敏度约到 9 mag，更暗的星表星（9.4-10.6 mag，
+    # 峰值仅 4-8σ）整类漏网残留。星表即点源真值，直接按星等分档盖章。
+    n_sweep = 0
+    sweep_px = 0
+    if catalog_sweep_mag_max > 0 and header is not None:
+        try:
+            from astropy.wcs import WCS as _WCS
+            from astropy.table import Table as _Table
+            _catdir = catalog_dir or (
+                str(Path(output_dir) / "catalogs") if output_dir else None)
+            _catp = (Path(_catdir) / f"{debug_prefix}_II293.ecsv"
+                     if (_catdir and debug_prefix) else None)
+            if _catp and Path(_catp).exists():
+                _tbl = _Table.read(_catp)
+                _wcs = _WCS(header)
+                _cx, _cy = _wcs.wcs_world2pix(
+                    np.asarray(_tbl['RAJ2000'], float),
+                    np.asarray(_tbl['DEJ2000'], float), 0)
+                _mg = np.asarray(_tbl['8.0mag'], float)
+                _h, _w2 = point_source_mask.shape
+                _yy, _xx = np.mgrid[:_h, :_w2]
+                _sweep_mask = np.zeros_like(point_source_mask, dtype=bool)
+                for _j in range(len(_tbl)):
+                    if not np.isfinite(_mg[_j]) or _mg[_j] > catalog_sweep_mag_max:
+                        continue
+                    _xc, _yc = _cx[_j], _cy[_j]
+                    if not (0 <= _yc < _h and 0 <= _xc < _w2):
+                        continue
+                    _r = (peak_radius_high if _mg[_j] < mag_low else
+                          peak_radius_mid if _mg[_j] < mag_high else peak_radius_low)
+                    # 暗档：mag ≥ faint_mag 的暗星用更小半径（默认 3 px）
+                    if (catalog_sweep_faint_mag > 0 and catalog_sweep_faint_radius > 0
+                            and _mg[_j] >= catalog_sweep_faint_mag):
+                        _r = catalog_sweep_faint_radius
+                    _sweep_mask |= (_xx - _xc) ** 2 + (_yy - _yc) ** 2 <= _r ** 2
+                    n_sweep += 1
+                _sweep_new = _sweep_mask & ~point_source_mask
+                sweep_px = int(_sweep_new.sum())
+                if _sweep_new.any():
+                    point_source_mask |= _sweep_mask
+                    filled_work = _reinflate(point_source_mask)
+                    logger.info("星表扫描：%d 个 II/293 源 (8.0mag<=%.1f) 盖章，"
+                                "新增 %d px，已补 inpaint", n_sweep,
+                                catalog_sweep_mag_max, sweep_px)
+            else:
+                logger.warning("星表扫描：无星表缓存 %s → 跳过", _catp)
+        except Exception as _exc:
+            logger.warning("星表扫描失败（%s）→ 跳过", _exc)
 
     # Re-count sources after refine
     _, n_sources = ndimage.label(point_source_mask)
@@ -1188,6 +1292,7 @@ def preprocess_glimpse_image(
         "photocal": _photocal_info,
         "extended_reject": _ext_info,
         "ring_fill": {"n_filled": int(n_ring_filled), "filled_px": int(ring_fill_px)},
+        "catalog_sweep": {"n_sources": int(n_sweep), "added_px": int(sweep_px)},
     }
 
 
@@ -1261,6 +1366,9 @@ def _load_preprocess_config(
         "photocal_ann_out": "photocal_ann_out",
         "extended_reject": "extended_reject",
         "ring_hole_min": "ring_hole_min",
+        "catalog_sweep_mag_max": "catalog_sweep_mag_max",
+        "catalog_sweep_faint_mag": "catalog_sweep_faint_mag",
+        "catalog_sweep_faint_radius": "catalog_sweep_faint_radius",
         "extended_reject_gfwhm": "extended_reject_gfwhm",
         "extended_reject_ee_ratio": "extended_reject_ee_ratio",
         "extended_reject_r_ee50": "extended_reject_r_ee50",
@@ -1474,6 +1582,7 @@ def preprocess_single_bubble(
         "photocal": result.get("photocal"),
         "extended_reject": result.get("extended_reject"),
         "ring_fill": result.get("ring_fill"),
+        "catalog_sweep": result.get("catalog_sweep"),
         "sigma_mean": float(sigma_map.mean()),
         "sigma_median": float(np.median(sigma_map)),
         "elapsed_sec": elapsed,
