@@ -144,6 +144,8 @@ preprocess:
   catalog_sweep_mag_max: 11.0
   catalog_sweep_faint_mag: 8.5      # 暗档星等阈：≥ 此值用 faint 半径（≤0 = 关闭）
   catalog_sweep_faint_radius: 3.0   # 暗档掩膜半径（px）
+  remove_small_components: 3        # 主流程：掩膜中 <N px 连通域清除（None/<=0 = 关闭）
+  cleaned_smooth_fwhm: 2.0          # 最终 cleaned 高斯平滑 FWHM px（<=0 = 关闭）
   mag_low: 4.75
   mag_high: 5.80
   catalog_min_matches: 5   # 星表匹配对数 <5 → 回退固定零点 ZP0_APERTURE=15.420（无逐图信息）

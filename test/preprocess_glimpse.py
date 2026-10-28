@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import warnings
 from pathlib import Path
 
@@ -63,6 +64,8 @@ EXT_REJECT_R_EE50 = None       # 可选：r_ee50 超过此值也判为展源（�
 EXT_REJECT_RADIUS = 2.0        # 被判为展源的源只给这个最小半径（保住星核、放开展源）
 EXT_BRIGHT_OVERLAP = 0.5     # 展源候选与亮星盘并集重叠比例 ≥ 此值 → 豁免剔除（≤0 = 关闭）
 RING_HOLE_MIN = 9
+REMOVE_SMALL_COMPONENTS = 3
+CLEANED_SMOOTH_FWHM = 2.0     # 最终 cleaned 图的高斯平滑 FWHM（px；<=0 = 关闭）   # 主流程：掩膜中 <N px 的连通域清除（None/<=0 = 关闭）
 CATALOG_SWEEP_MAG_MAX = 11.0
 CATALOG_SWEEP_FAINT_MAG = 8.5   # 星表扫描暗档：8.0mag ≥ 此值的源用 faint 半径（≤0 = 关闭）
 CATALOG_SWEEP_FAINT_RADIUS = 3.0  # 暗档掩膜半径（px）  # 星表扫描：8.0mag ≤ 此值的 II/293 源全部盖章掩膜（<0 = 关闭）            # 环状连通域填补：洞像素 ≥ 此值且与 refine 盘重叠 → 填实（≤0 = 关闭）
@@ -319,6 +322,165 @@ def _fill_rings(point_source_mask, refine_disks_union, ring_hole_min):
     return mask, n_filled, filled_px
 
 
+def _noise_fill_disk(data, mask, x, y, r, r_in=8, r_out=25, seed=20261020):
+    """极亮星残斑终处置（PLAN-3）：掩膜盘内部用环带噪声合成量替换。
+
+    new = mean(annulus) + std(annulus) * Gauss(0,1)，固定 seed 保证可复现。
+    只替换盘内**已掩膜**像素（未掩膜像素可能是星云，不动）。
+    Returns (data, n_filled)。
+    """
+    rng = np.random.default_rng(seed)
+    h, w = data.shape
+    yy, xx = np.mgrid[:h, :w]
+    rr = np.sqrt((xx - x) ** 2 + (yy - y) ** 2)
+    ann = (rr >= r + r_in) & (rr <= r + r_in + r_out) & ~mask
+    vals = data[ann]
+    vals = vals[np.isfinite(vals)]
+    if len(vals) < 30:
+        logger.warning("noise_fill: (%d,%d) 环带样本不足 %d → 跳过", x, y, len(vals))
+        return data, 0
+    mu = float(np.mean(vals))
+    sd = float(np.std(vals))
+    disk = (rr <= r) & mask
+    n = int(disk.sum())
+    data[disk] = mu + sd * rng.standard_normal(n)
+    logger.info("noise_fill: (%d,%d) r=%d 盘内 %d px → μ=%.1f+σ=%.1f×Gauss (环带 %d 样本)",
+                x, y, r, n, mu, sd, len(vals))
+    return data, n
+
+
+def _diffuse_fill(data, region, iters=800):
+    """Laplace 迭代扩散：``region`` 内像素向边界收敛（边界固定）。
+
+    用于人工掩膜的填充修正：wavelet 重建只阈值化 w1/w2，粗尺度源通量
+    会在掩膜区留下平滑鼓包（N81 PLAN-3 实测）；扩散填充把掩膜区强制
+    收敛到周边环境水平。data 就地修改。
+    """
+    m = region.astype(bool)
+    if not m.any():
+        return data
+    out = data
+    for _ in range(int(iters)):
+        sm = (np.roll(out, 1, 0) + np.roll(out, -1, 0)
+              + np.roll(out, 1, 1) + np.roll(out, -1, 1)) / 4.0
+        out[m] = sm[m]
+    return out
+
+
+def _diffuse_fill_region(data, region, seed=20261020, iters=1500,
+                         ring_in=3, ring_out=9, noise=True):
+    """Laplace 扩散填充区域（以周边真实数据为边界）+ 可选噪声匹配。
+
+    data 就地修改。噪声 σ 取自区域外 ring_in–ring_out px 环带，
+    保证填充纹理与周围一致（避免"过度平滑圆盘"观感）。
+    Returns (data, sd)。
+    """
+    from scipy import ndimage as ndi
+    region = region.astype(bool)
+    if not region.any():
+        return data, 0.0
+    bnd = ndi.binary_dilation(region) & ~region
+    med = float(np.median(data[bnd])) if bnd.any() else 0.0
+    data[region] = med
+    for _ in range(int(iters)):
+        sm = (np.roll(data, 1, 0) + np.roll(data, -1, 0)
+              + np.roll(data, 1, 1) + np.roll(data, -1, 1)) / 4.0
+        data[region] = sm[region]
+    sd = 0.0
+    if noise:
+        ring = (ndi.binary_dilation(region, iterations=ring_out)
+                & ~ndi.binary_dilation(region, iterations=ring_in) & ~region)
+        if ring.any():
+            # σ-clipped std：排除环带内亮源/结构，取纯噪声水平
+            from astropy.stats import sigma_clipped_stats as _scs
+            _, _, sd_clip = _scs(data[ring], sigma=3.0, maxiters=5)
+            sd = float(sd_clip)
+            rng = np.random.default_rng(seed)
+            data[region] += rng.standard_normal(int(region.sum())) * sd
+    return data, sd
+
+
+def _mask_diffraction_spikes(point_source_mask, data, x, y, *,
+                             r_in=45, r_out=250, n_theta=720,
+                             snr=5.0, min_width_deg=0.5, extra_bg=62.0):
+    """检测并掩膜极亮星的衍射尖峰（PLAN-3 逐样本开关）。
+
+    以 (x, y) 为中心做极坐标采样：每个角度 bin 取径向强度中位数，
+    超过「角向轮廓中位数 + snr·MAD」的连续角度区判为衍射条纹，
+    对应楔形区域（r ∈ [r_in, r_out]）加入掩膜。
+
+    Returns (mask, n_spikes, total_px, angles_deg)
+    """
+    h, w = data.shape
+    x0, x1 = max(0, int(x - r_out) - 2), min(w, int(x + r_out) + 3)
+    y0, y1 = max(0, int(y - r_out) - 2), min(h, int(y + r_out) + 3)
+    cut = data[y0:y1, x0:x1].astype(float)
+    cx, cy = x - x0, y - y0
+    # 局部本底：切图边缘中位数（远离源与尖峰）
+    edge = np.concatenate([cut[0, :], cut[-1, :], cut[:, 0], cut[:, -1]])
+    bg = float(np.nanmedian(edge))
+
+    th_deg = np.linspace(0.0, 360.0, n_theta, endpoint=False)
+    r_grid = np.arange(r_in, r_out, 1.0)
+    tt, rr = np.meshgrid(np.deg2rad(th_deg), r_grid)
+    ys = cy + rr * np.sin(tt)
+    xs = cx + rr * np.cos(tt)
+    from scipy.ndimage import map_coordinates
+    pol = map_coordinates(cut, [ys, xs], order=1, mode="constant", cval=np.nan) - bg
+    # 统计量用 p99：尖峰角宽随 1/r 收缩，任一角度 bin 内尖峰只占少数半径，
+    # median/p90 会稀释信号；p99 对"窄而亮"的条纹最敏感（N81 实测标定）
+    prof = np.nanpercentile(pol, 99, axis=0)
+    good = np.isfinite(prof)
+    med = np.median(prof[good])
+    mad = np.median(np.abs(prof[good] - med)) * 1.4826
+    if mad <= 0:
+        mad = np.std(prof[good]) + 1e-6
+    thr_core = med + snr * mad          # 尖峰核心阈值
+    thr_edge = med + 0.4 * snr * mad    # 邻域并入阈值（盖住内半径处较宽的条纹）
+    is_spike = good & (prof > thr_core)
+    is_near = good & (prof > thr_edge)
+
+    # 连续角度区（含 0/360 环绕合并），宽度不足的丢弃
+    idx = np.where(is_spike)[0]
+    angles = []
+    if len(idx):
+        groups = np.split(idx, np.where(np.diff(idx) > 1)[0] + 1)
+        if len(groups) > 1 and 0 in groups[0] and (n_theta - 1) in groups[-1]:
+            groups[0] = np.concatenate([groups[-1] - n_theta, groups[0]])
+            groups = groups[:-1]
+        for g in groups:
+            # 并入两侧 p99 > thr_edge 的邻域 bin（条纹在 r 小处角宽更大）
+            lo, hi = g[0], g[-1]
+            while is_near[(lo - 1) % n_theta] and (lo - 1) % n_theta not in idx:
+                lo -= 1
+            while is_near[(hi + 1) % n_theta] and (hi + 1) % n_theta not in idx:
+                hi += 1
+            width = (hi - lo + 1) * 360.0 / n_theta
+            if width >= min_width_deg:
+                angles.append((float(th_deg[lo % n_theta]),
+                               float(th_deg[hi % n_theta])))
+    if not angles:
+        return point_source_mask, 0, 0, []
+
+    yy, xx = np.mgrid[:h, :w]
+    dx, dy = xx - x, yy - y
+    rr_pix = np.sqrt(dx ** 2 + dy ** 2)
+    th_pix = np.rad2deg(np.arctan2(dy, dx)) % 360.0
+    spike_mask = np.zeros_like(point_source_mask, dtype=bool)
+    for a0, a1 in angles:
+        if a0 <= a1:
+            in_w = (th_pix >= a0) & (th_pix <= a1)
+        else:
+            in_w = (th_pix >= a0) | (th_pix <= a1)
+        spike_mask |= in_w & (rr_pix >= r_in) & (rr_pix <= r_out)
+    spike_mask &= ~point_source_mask
+    total = int(spike_mask.sum())
+    logger.info("衍射尖峰掩膜: %d 条条纹（角度 %s），遮蔽 %d px",
+                len(angles), [(round(a0, 1), round(a1, 1)) for a0, a1 in angles], total)
+    out = point_source_mask | spike_mask
+    return out, len(angles), total, angles
+
+
 def _aperture_photometry(data, x, y, ap_radius=APERTURE_RADIUS_PX,
                          ann_in=ANNULUS_IN_PX, ann_out=ANNULUS_OUT_PX):
     """对给定质心做孔径测光（局部本底取环形中值），返回 (flux, m_inst, valid)。
@@ -499,6 +661,16 @@ def preprocess_glimpse_image(
     catalog_sweep_mag_max: float = CATALOG_SWEEP_MAG_MAX,
     catalog_sweep_faint_mag: float = CATALOG_SWEEP_FAINT_MAG,
     catalog_sweep_faint_radius: float = CATALOG_SWEEP_FAINT_RADIUS,
+    manual_disks: list | None = None,      # 人工盖章 [[x,y,r],...]（PLAN-3 逐样本，默认 None）
+    manual_grow: list | None = None,       # 人工扩径 [[x,y,dr],...]：就近掩膜连通域膨胀 dr px
+    manual_inpaint_mode: str | None = None,  # "diffuse" = 人工掩膜增量区做 Laplace 扩散填充
+    noise_fill: dict | None = None,          # 残斑终处置 {"x","y","r","seed"}（PLAN-3）
+    manual_unmask_rect: list | None = None,  # 去掩膜 [[x0,x1,y0,y1],...]：矩形内最大 2 个连通域整体移除
+    manual_shrink_disk: list | None = None,  # 缩径 [[x,y,r_keep,r_clear],...]：去掉 r_keep<r<=r_clear 环带掩膜
+    radius_overrides: list | None = None,    # Step3 半径覆盖 [[x,y,r],...]：匹配位置(<2px)的源强制半径（PLAN-3）
+    remove_small_components: int | None = REMOVE_SMALL_COMPONENTS,
+    cleaned_smooth_fwhm: float = CLEANED_SMOOTH_FWHM,  # 最终 cleaned 高斯平滑 FWHM（px）  # 掩膜中 <N px 连通域清除（主流程默认 3）
+    spike_mask: dict | None = None,        # 衍射尖峰掩膜 {"x","y","r_in","r_out","snr"}（PLAN-3）
     debug_scales: bool = True,
     output_dir: str | Path | None = None,
     debug_prefix: str | None = None,
@@ -720,6 +892,22 @@ def preprocess_glimpse_image(
             n_low = int(np.sum(s_peak < t_lo))
             n_mid = int(np.sum((s_peak >= t_lo) & (s_peak < t_hi)))
             n_high = int(np.sum(s_peak >= t_hi))
+
+        # ── 半径覆盖（PLAN-3 逐样本）：指定位置的源强制半径 ──
+        # 典型用例：某亮星 45px 分档过大，个别指定 15px 等。匹配半径 2px。
+        if radius_overrides:
+            for _ox, _oy, _or in radius_overrides:
+                _d2 = (np.asarray(xs, float) - float(_ox)) ** 2 + (
+                    np.asarray(ys, float) - float(_oy)) ** 2
+                _hits = np.where(_d2 <= 4.0)[0]
+                for _h in _hits:
+                    radii[_h] = int(_or)
+                if len(_hits):
+                    logger.info("radius_override: (%s,%s) → r=%s 命中 %d 个源",
+                                _ox, _oy, _or, len(_hits))
+                else:
+                    logger.warning("radius_override: (%s,%s) 2px 内无源 → 未生效",
+                                   _ox, _oy)
 
         # 亮星盘集合（分档半径、降级前）——供 7b/8b 豁免判定复用
         bright_disks = [(float(x), float(y), float(r))
@@ -1009,13 +1197,15 @@ def preprocess_glimpse_image(
         filled_work[np.isnan(filled_work)] = bg[np.isnan(filled_work)]
 
     # ── Step 8b: refine — re-run DAOStarFinder on cleaned, catch residuals ──
-    def _reinflate(mask_full):
-        """从 pre-cleaned work_data 对给定掩膜重建 filled_work（re-inpaint）。
+    def _reinflate(mask_full, base=None):
+        """对给定掩膜重建 filled_work（re-inpaint）。
 
-        refine 新增源后与环状填补后共用同一逻辑（DRY）；
+        base=None 时从 pre-cleaned work_data 出发（旧行为）；PLAN-3 缩径/
+        去掩膜场景传 base=original_work——等价于"按新掩膜从头做 inpainting"，
+        未掩膜像素保持原始星晕，掩膜区从周边真实通量重建（无旧重建补丁）。
         n_inpaint_iters>0 走小波软阈值迭代，否则中值滤波回填。
         """
-        fw = work_data.copy()
+        fw = (base if base is not None else work_data).copy()
         if n_inpaint_iters > 0:
             for it in range(n_inpaint_iters):
                 coeffs_inp = transform(fw, level=n_scales)
@@ -1081,6 +1271,14 @@ def preprocess_glimpse_image(
                                 radii[_j] = (peak_radius_high if _mg[_k] < mag_low else
                                              peak_radius_mid if _mg[_k] < mag_high else
                                              peak_radius_low)
+                                # radius_overrides 同样作用于仲裁分档（N115 PLAN-3）
+                                if radius_overrides:
+                                    for _ox, _oy, _orr in radius_overrides:
+                                        if ((float(xs[_j]) - float(_ox)) ** 2
+                                                + (float(ys[_j]) - float(_oy)) ** 2 <= 4.0):
+                                            radii[_j] = int(_orr)
+                                            print(f"[TRACE] refine 仲裁 override: ({xs[_j]:.0f},{ys[_j]:.0f}) m_cat={_mg[_k]:.2f} → r={int(_orr)}")
+                                            break
                         _n_cat = int(catalog_ok.sum())
                         if _n_cat:
                             logger.info("refine 星表仲裁：%d/%d 个新增源匹配 II/293 → "
@@ -1133,7 +1331,6 @@ def preprocess_glimpse_image(
                     rr = np.sqrt((xx - xc)**2 + (yy - yc)**2)
                     refine_mask |= rr <= r
         refine_disks_union |= refine_mask
-        # Only keep sources NOT already in mask
         # 保护像素：wavelet 侧判定为延展而刻意保留的结构，
         # 不得被 refine 重新当作 «残留源» 掩掉（否则剔除被部分抵消）。
         prot = spared_mask if spared_mask is not None else np.zeros_like(refine_mask, dtype=bool)
@@ -1199,6 +1396,14 @@ def preprocess_glimpse_image(
                     if (catalog_sweep_faint_mag > 0 and catalog_sweep_faint_radius > 0
                             and _mg[_j] >= catalog_sweep_faint_mag):
                         _r = catalog_sweep_faint_radius
+                    # radius_overrides 同样作用于扫描盖章（与 Step3 一致，N115 PLAN-3）
+                    if radius_overrides:
+                        for _ox, _oy, _orr in radius_overrides:
+                            if ((_xc - float(_ox)) ** 2 + (_yc - float(_oy)) ** 2
+                                    <= 4.0):
+                                _r = int(_orr)
+                                print(f"[TRACE] sweep override: ({_xc:.0f},{_yc:.0f}) → r={_r}")
+                                break
                     _sweep_mask |= (_xx - _xc) ** 2 + (_yy - _yc) ** 2 <= _r ** 2
                     n_sweep += 1
                 _sweep_new = _sweep_mask & ~point_source_mask
@@ -1213,6 +1418,188 @@ def preprocess_glimpse_image(
                 logger.warning("星表扫描：无星表缓存 %s → 跳过", _catp)
         except Exception as _exc:
             logger.warning("星表扫描失败（%s）→ 跳过", _exc)
+
+    # ── 人工掩膜覆盖（PLAN-3 逐样本；config 缺省 None → 零影响）──
+    n_manual_disks = 0
+    n_manual_grow = 0
+    manual_px = 0
+    manual_region = np.zeros(point_source_mask.shape, dtype=bool)  # 人工增量区域（扩散填充用）
+    if manual_grow:
+        lab_m, _nm = ndimage.label(point_source_mask)
+        _grow_mask = np.zeros_like(point_source_mask, dtype=bool)
+        for _gx, _gy, _dr in manual_grow:
+            _gx, _gy, _dr = int(_gx), int(_gy), int(_dr)
+            _lid = lab_m[_gy, _gx]
+            if _lid == 0:
+                # 不在掩膜上 → 找 15 px 内最近连通域
+                _ys, _xs = np.where(point_source_mask[
+                    max(0, _gy-15):_gy+16, max(0, _gx-15):_gx+16])
+                if len(_ys) == 0:
+                    logger.warning("manual_grow: (%d,%d) 15px 内无掩膜 → 跳过", _gx, _gy)
+                    continue
+                _d2 = (_ys + max(0, _gy-15) - _gy)**2 + (_xs + max(0, _gx-15) - _gx)**2
+                _k = int(np.argmin(_d2))
+                _lid = lab_m[_ys[_k] + max(0, _gy-15), _xs[_k] + max(0, _gx-15)]
+            _comp = lab_m == _lid
+            _grown = ndimage.binary_dilation(_comp, iterations=_dr)
+            _grow_mask |= _grown & ~point_source_mask
+            n_manual_grow += 1
+            logger.info("manual_grow: (%d,%d) 连通域膨胀 %d px", _gx, _gy, _dr)
+        if _grow_mask.any():
+            manual_px += int(_grow_mask.sum())
+            point_source_mask |= _grow_mask
+            manual_region |= _grown  # 完整膨胀域（含与既有掩膜重叠处，扩散需覆盖鼓包）
+    if manual_disks:
+        _h_m, _w_m = point_source_mask.shape
+        _yy_m, _xx_m = np.mgrid[:_h_m, :_w_m]
+        _disk_mask = np.zeros_like(point_source_mask, dtype=bool)
+        for _dx, _dy, _dr in manual_disks:
+            _dx, _dy, _dr = int(_dx), int(_dy), int(_dr)
+            _disk_mask |= (_xx_m - _dx) ** 2 + (_yy_m - _dy) ** 2 <= _dr ** 2
+            n_manual_disks += 1
+            logger.info("manual_disk: (%d,%d) r=%d", _dx, _dy, _dr)
+        _disk_new = _disk_mask & ~point_source_mask
+        if _disk_new.any():
+            manual_px += int(_disk_new.sum())
+            point_source_mask |= _disk_mask
+        manual_region |= _disk_mask  # 完整盘域：鼓包常落在与 sweep 盘重叠处
+    if n_manual_disks or n_manual_grow:
+        filled_work = _reinflate(point_source_mask)
+        if manual_inpaint_mode == "diffuse" and manual_region.any():
+            # wavelet 重建只阈值化 w1/w2，粗尺度源通量会在掩膜区留鼓包；
+            # 人工增量区域再用 Laplace 扩散收敛到边界（PLAN-3 N81 标定）
+            filled_work = _diffuse_fill(filled_work, manual_region, iters=800)
+            logger.info("人工掩膜扩散填充：%d px 区域 Laplace 收敛", int(manual_region.sum()))
+        logger.info("人工掩膜覆盖：%d 盘 + %d 扩径，新增 %d px，已补 inpaint",
+                    n_manual_disks, n_manual_grow, manual_px)
+
+    # ── 人工去掩膜（PLAN-3）：矩形内最大 2 个连通域整体移除 + 补 inpaint ──
+    if manual_unmask_rect:
+        lab_u, _ = ndimage.label(point_source_mask)
+        removed_px = 0
+        _unmask = np.zeros_like(point_source_mask, dtype=bool)
+        for _r in manual_unmask_rect:
+            _x0, _x1, _y0, _y1 = (int(v) for v in _r[:4])
+            _in = np.zeros_like(point_source_mask, dtype=bool)
+            _in[_y0:_y1 + 1, _x0:_x1 + 1] = True
+            _hit = point_source_mask & _in
+            _labs, _cnt = np.unique(lab_u[_hit], return_counts=True)
+            if len(_labs) == 0:
+                logger.warning("manual_unmask_rect: %s 矩形内无掩膜 → 跳过", _r)
+                continue
+            # 条目第 5 元素可选：'all'/负数 = 移除全部相交连通域；
+            # 缺省 = 2（历史行为：仅最大 2 个）
+            _top = _r[4] if len(_r) > 4 else 2
+            if isinstance(_top, str) and _top.lower() == 'all':
+                _order = np.argsort(_cnt)[::-1]
+            elif int(_top) < 0:
+                _order = np.argsort(_cnt)[::-1]
+            else:
+                _order = np.argsort(_cnt)[::-1][:int(_top)]
+            for _k in _order:
+                _unmask |= lab_u == _labs[_k]
+            logger.info("manual_unmask_rect: %s 移除 %d 个连通域（%s），共 %d px",
+                        _r, len(_order),
+                        [(int(_labs[_k]), int(_cnt[_k])) for _k in _order],
+                        int(sum(_cnt[_k] for _k in _order)))
+        _unmask &= point_source_mask
+        removed_px = int(_unmask.sum())
+        if removed_px:
+            point_source_mask &= ~_unmask
+            # 恢复被移除像素的原始通量（work_data 环带处可能已被 Step4 改写）
+            filled_work[_unmask] = original_work[_unmask]
+            # 按新掩膜重做 inpainting（只更新保留掩膜像素）
+            filled_work = _reinflate(point_source_mask)
+            logger.info("人工去掩膜：移除 %d px，原始通量已恢复，核心已重做 inpaint",
+                        removed_px)
+
+
+
+    # ── 人工缩径（PLAN-3）：去掉环带掩膜 + 补 inpaint ──
+    if manual_shrink_disk:
+        _h_s, _w_s = point_source_mask.shape
+        _yy_s, _xx_s = np.mgrid[:_h_s, :_w_s]
+        _shrink = np.zeros_like(point_source_mask, dtype=bool)
+        for _sx, _sy, _rk, _rc in manual_shrink_disk:
+            _rr = (_xx_s - _sx) ** 2 + (_yy_s - _sy) ** 2
+            _mask_in = (_rr > _rk ** 2) & (_rr <= _rc ** 2) & point_source_mask
+            _shrink |= _mask_in
+            logger.info("manual_shrink_disk: (%d,%d) 去除 %d–%d px 环带掩膜 %d px",
+                        _sx, _sy, _rk, _rc, int(_mask_in.sum()))
+        _shrink &= point_source_mask
+        if _shrink.any():
+            point_source_mask &= ~_shrink
+            # PLAN-3：以 original_work（星晕完好）为底，清除环带用
+            # Laplace 扩散填充（从周边真实星晕边界收敛，无锐利边缘）
+            # + 环带噪声匹配（避免过度平滑圆盘观感）
+            # 1) 掩膜更新在先：环带移出掩膜
+            # 2) 恢复环带原始星晕——filled_work 环带处是此前的重建值（45px 盘
+            #    的平滑填充），必须从 original_work（Step4 biharmonic 前副本）
+            #    恢复原始通量；不能用 work_data（同样被 Step4 改写，N115 实测）
+            filled_work[_shrink] = original_work[_shrink]
+            # 3) 按新掩膜（r_keep 核心）重做 inpainting：只更新保留掩膜像素，
+            #    环带原始星晕不动
+            filled_work = _reinflate(point_source_mask)
+            # 4) 可选扩散平滑（manual_inpaint_mode='diffuse'）
+            if manual_inpaint_mode == "diffuse":
+                rng_seed = 20261020
+                for _k_i, (_sx, _sy, _rk, _rc) in enumerate(manual_shrink_disk):
+                    _reg = np.zeros_like(point_source_mask, dtype=bool)
+                    _yy_r, _xx_r = np.mgrid[:_reg.shape[0], :_reg.shape[1]]
+                    _reg[(_xx_r - _sx) ** 2 + (_yy_r - _sy) ** 2 <= _rk ** 2] = True
+                    sd = _diffuse_fill_region(filled_work, _reg,
+                                              seed=rng_seed + _k_i, noise=False)
+                    logger.info("扩散填充: (%d,%d) 核心r<=%d 区域 %d px (σ=%.2f)",
+                                _sx, _sy, _rk, int(_reg.sum()), sd)
+            logger.info("人工缩径：移除 %d px，环带原始星晕已恢复，核心已重做 inpaint",
+                        int(_shrink.sum()))
+
+    # ── 残斑终处置：噪声合成填充（极亮星 inpaint 无法归零，PLAN-3 N81）──
+    n_noise = 0
+    if noise_fill:
+        filled_work, n_noise = _noise_fill_disk(
+            filled_work, point_source_mask,
+            int(noise_fill.get("x", 0)), int(noise_fill.get("y", 0)),
+            r=int(noise_fill.get("r", 45)),
+            r_in=int(noise_fill.get("ann_in", 8)),
+            r_out=int(noise_fill.get("ann_width", 25)),
+            seed=int(noise_fill.get("seed", 20261020)))
+
+    # ── 衍射尖峰掩膜（PLAN-3 逐样本开关）──
+    # ⚠ 2026-10-20 N81 实测失败弃用：p99 角向检测出的 23 条"条纹"多为星场巧合
+    #   放射结构，楔形 inpaint 后条纹仍可见、且误掩 genuine 星场特征。
+    #   保留代码供追溯，调用已注释；spike_mask 配置键不再生效。
+    n_spikes = 0
+    spike_px = 0
+    if False and spike_mask:
+        point_source_mask, n_spikes, spike_px, _angles = _mask_diffraction_spikes(
+            point_source_mask, original_work,
+            int(spike_mask.get("x", 0)), int(spike_mask.get("y", 0)),
+            r_in=int(spike_mask.get("r_in", 45)),
+            r_out=int(spike_mask.get("r_out", 250)),
+            snr=float(spike_mask.get("snr", 5.0)))
+        if n_spikes:
+            filled_work = _reinflate(point_source_mask)
+            logger.info("尖峰掩膜后已补 inpaint（%d px）", spike_px)
+
+    # ── 人工小连通域清除（PLAN-3）：全图移除 <N px 的掩膜连通域 ──
+    if remove_small_components and remove_small_components > 0:
+        _lab_s, _n_s = ndimage.label(point_source_mask)
+        _sz_s = np.bincount(_lab_s.ravel())
+        _small = np.zeros_like(point_source_mask, dtype=bool)
+        _n_rm = 0
+        for _i in range(1, _n_s + 1):
+            if _sz_s[_i] < remove_small_components:
+                _small |= _lab_s == _i
+                _n_rm += 1
+        _small &= point_source_mask
+        _px_s = int(_small.sum())
+        if _px_s:
+            point_source_mask &= ~_small
+            logger.info("remove_small_components: 清除 < %d px 连通域 %d 个（%d px）",
+                        remove_small_components, _n_rm, _px_s)
+        else:
+            logger.info("remove_small_components: 无 < %d px 连通域", remove_small_components)
 
     # Re-count sources after refine
     _, n_sources = ndimage.label(point_source_mask)
@@ -1262,6 +1649,17 @@ def preprocess_glimpse_image(
     logger.info("  sigma_map: stride=%d, %d grid points, %d valid → interpolated",
                 sigma_stride, sigma_grid.size, valid.sum())
 
+    # ── Step 9c: σ_map 噪声传播缩放（与 cleaned 平滑保持一致）──
+    # cleaned 经 FWHM=cleaned_smooth_fwhm 高斯平滑后，白噪声标准差按
+    # √(Σk²) = 1/(2√π·σ_g) 缩小（σ_g = FWHM/2.3548）。σ_map 表征
+    # bootstrap 扰动与误差加权，必须与平滑后的数据噪声一致。
+    if cleaned_smooth_fwhm and cleaned_smooth_fwhm > 0:
+        _sig_g = cleaned_smooth_fwhm / 2.3548200450309493
+        _noise_factor = 1.0 / (2.0 * np.sqrt(np.pi) * _sig_g)
+        sigma_map *= _noise_factor
+        logger.info("  sigma_map 噪声传播缩放: FWHM=%.1f px → ×%.3f",
+                    cleaned_smooth_fwhm, _noise_factor)
+
     # # ── Step 9b: bg_map — fast sliding median on original image ──
     # # Fill point_source_mask with global median → C-optimised
     # # ndimage.median_filter avoids the 135s generic_filter overhead.
@@ -1274,6 +1672,12 @@ def preprocess_glimpse_image(
 
     # ── Step 10: revert offset ──
     cleaned_data = filled_work
+    if cleaned_smooth_fwhm and cleaned_smooth_fwhm > 0:
+        from scipy.ndimage import gaussian_filter as _gauss
+        _sigma = cleaned_smooth_fwhm / 2.3548
+        cleaned_data = _gauss(cleaned_data, sigma=_sigma, mode="nearest")
+        logger.info("cleaned 平滑: FWHM=%.1f px (σ=%.2f), mode=nearest",
+                    cleaned_smooth_fwhm, _sigma)
     if shifted:
         cleaned_data = filled_work - offset
 
@@ -1293,6 +1697,11 @@ def preprocess_glimpse_image(
         "extended_reject": _ext_info,
         "ring_fill": {"n_filled": int(n_ring_filled), "filled_px": int(ring_fill_px)},
         "catalog_sweep": {"n_sources": int(n_sweep), "added_px": int(sweep_px)},
+        "spike_mask": {"n_spikes": int(n_spikes), "added_px": int(spike_px)},
+        "noise_fill": {"n_filled": int(n_noise)},
+        "manual_unmask": {"applied": bool(manual_unmask_rect)},
+        "manual_adjust": {"n_disks": int(n_manual_disks), "n_grow": int(n_manual_grow),
+                          "added_px": int(manual_px)},
     }
 
 
@@ -1369,6 +1778,16 @@ def _load_preprocess_config(
         "catalog_sweep_mag_max": "catalog_sweep_mag_max",
         "catalog_sweep_faint_mag": "catalog_sweep_faint_mag",
         "catalog_sweep_faint_radius": "catalog_sweep_faint_radius",
+        "manual_disks": "manual_disks",
+        "manual_grow": "manual_grow",
+        "spike_mask": "spike_mask",
+        "manual_inpaint_mode": "manual_inpaint_mode",
+        "noise_fill": "noise_fill",
+        "manual_unmask_rect": "manual_unmask_rect",
+        "manual_shrink_disk": "manual_shrink_disk",
+        "radius_overrides": "radius_overrides",
+        "remove_small_components": "remove_small_components",
+        "cleaned_smooth_fwhm": "cleaned_smooth_fwhm",
         "extended_reject_gfwhm": "extended_reject_gfwhm",
         "extended_reject_ee_ratio": "extended_reject_ee_ratio",
         "extended_reject_r_ee50": "extended_reject_r_ee50",
@@ -1583,6 +2002,10 @@ def preprocess_single_bubble(
         "extended_reject": result.get("extended_reject"),
         "ring_fill": result.get("ring_fill"),
         "catalog_sweep": result.get("catalog_sweep"),
+        "noise_fill": result.get("noise_fill"),
+        "manual_unmask": result.get("manual_unmask"),
+        "spike_mask": result.get("spike_mask"),
+        "manual_adjust": result.get("manual_adjust"),
         "sigma_mean": float(sigma_map.mean()),
         "sigma_median": float(np.median(sigma_map)),
         "elapsed_sec": elapsed,
