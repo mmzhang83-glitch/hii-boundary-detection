@@ -334,7 +334,18 @@ def test_single_bubble(
             _xc_p = _xc_orig if _ds_info else float(xc)
             _yc_p = _yc_orig if _ds_info else float(yc)
             _rmax_p = _ds_info["original_rmax"] if _ds_info else rmax_pixel
+            # 背景 ROI 下限必须覆盖边界：bootstrap 中位边界可低于 scan 的
+            # rmin_final（每次迭代独立扫描），否则背景 extent 与边界错位
+            # （N81 实测：rmin_final=76.3 而边界到 65 → 边界压在空白区）
+            # 注意：不能用 `result.get(...) or [...]`——boundary_radii 是 ndarray 时
+            # 触发 “truth value of an array is ambiguous”（N81 重跑实测）
+            _br_raw = result.get("boundary_radii")
+            _br = np.asarray([] if _br_raw is None else _br_raw, dtype=float)
+            _br = _br[np.isfinite(_br)]
+            if _br.size == 0:
+                _br = np.array([np.inf])
             _rmin_p = result.get("rmin_final", _rmax_p * 0.05)
+            _rmin_p = max(0.0, min(float(_rmin_p), float(np.min(_br)) - 5.0))
             from boundary_detection.extract_circle_boundary import manual_polar_transform
             _n_radii = max(int(_rmax_p - _rmin_p), 20)
             _prr = np.linspace(_rmin_p, _rmax_p, _n_radii)
