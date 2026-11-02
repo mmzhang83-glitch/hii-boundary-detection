@@ -62,6 +62,81 @@ class RealBubbleResult:
 
 
 # ---------------------------------------------------------------------------
+# Overlay 极坐标背景 ROI
+# ---------------------------------------------------------------------------
+
+
+def overlay_polar_roi(
+    cleaned: np.ndarray,
+    xc: float,
+    yc: float,
+    boundary_radii,
+    uncertainty=None,
+    rmin_final=None,
+    rmax_pixel=None,
+    k_sigma: float = 5.0,
+    min_margin: float = 10.0,
+    min_rows: int = 20,
+):
+    """构造 overlay 不确定度 panel 的极坐标背景 ROI。
+
+    口径（design: docs/superpowers/specs/2026-11-03-overlay-polar-roi-design.md）：
+
+    - 下限 ``lo = max(0, min(rmin_final, min(boundary) - 5))``
+      —— bootstrap 中位边界可低于 scan 的 ``rmin_final``（每次迭代独立扫描），
+      若用 ``rmin_final`` 作背景下界，边界会压在空白区（N81 实测 65 < 76.3）。
+    - 上限 ``hi = min(rmax_pixel, max(boundary) + margin)``
+      —— ``rmax_pixel`` 是搜索窗外半径，与边界无关；直接用它会让 panel 装下
+      整个搜索窗（N81: rmax/r̄ = 2.24，边界挤在底部 1/4）。故按边界截断，
+      只保留 ``margin = max(min_margin, k_sigma * p95(σ))`` 的上下文。
+
+    Returns
+    -------
+    (polar_image, radii, lo, hi) : 极坐标 ROI（形状 ``(n, 360)``）、径向网格、上下限。
+    """
+    from boundary_detection.extract_circle_boundary import manual_polar_transform
+
+    def _finite(v):
+        if v is None:
+            return np.array([], dtype=float)
+        a = np.asarray(v, dtype=float).ravel()
+        return a[np.isfinite(a)]
+
+    br = _finite(boundary_radii)
+    sig = _finite(uncertainty)
+
+    rmax_lim = float(rmax_pixel) if rmax_pixel is not None else float(
+        min(cleaned.shape) / 2.0 * 0.95)  # 退化：不越过图像边界（否则 cval=nan）
+
+    lo = float(rmin_final) if rmin_final is not None else rmax_lim * 0.05
+    if br.size:
+        lo = min(lo, float(br.min()) - 5.0)
+    lo = max(0.0, lo)
+
+    margin = float(min_margin)
+    if sig.size:
+        margin = max(margin, float(k_sigma) * float(np.percentile(sig, 95)))
+
+    hi = rmax_lim
+    if br.size:
+        hi = min(rmax_lim, float(br.max()) + margin)
+
+    # 退化保护：保证 panel 至少能看到边界 plus 一点上下下文
+    if hi - lo < 2.0 * min_margin:
+        center = (lo + hi) / 2.0
+        lo = max(0.0, center - min_margin)
+        hi = center + min_margin
+
+    n = max(int(round(hi - lo)), min_rows)
+    rr = np.linspace(lo, hi, n)
+    polar = manual_polar_transform(
+        cleaned, center=(xc, yc),
+        output_shape=(n, 360),
+        radius_range=(lo, hi))
+    return polar, rr, lo, hi
+
+
+# ---------------------------------------------------------------------------
 # Per-bubble detection
 # ---------------------------------------------------------------------------
 
@@ -334,25 +409,11 @@ def test_single_bubble(
             _xc_p = _xc_orig if _ds_info else float(xc)
             _yc_p = _yc_orig if _ds_info else float(yc)
             _rmax_p = _ds_info["original_rmax"] if _ds_info else rmax_pixel
-            # 背景 ROI 下限必须覆盖边界：bootstrap 中位边界可低于 scan 的
-            # rmin_final（每次迭代独立扫描），否则背景 extent 与边界错位
-            # （N81 实测：rmin_final=76.3 而边界到 65 → 边界压在空白区）
-            # 注意：不能用 `result.get(...) or [...]`——boundary_radii 是 ndarray 时
-            # 触发 “truth value of an array is ambiguous”（N81 重跑实测）
-            _br_raw = result.get("boundary_radii")
-            _br = np.asarray([] if _br_raw is None else _br_raw, dtype=float)
-            _br = _br[np.isfinite(_br)]
-            if _br.size == 0:
-                _br = np.array([np.inf])
-            _rmin_p = result.get("rmin_final", _rmax_p * 0.05)
-            _rmin_p = max(0.0, min(float(_rmin_p), float(np.min(_br)) - 5.0))
-            from boundary_detection.extract_circle_boundary import manual_polar_transform
-            _n_radii = max(int(_rmax_p - _rmin_p), 20)
-            _prr = np.linspace(_rmin_p, _rmax_p, _n_radii)
-            _pb = manual_polar_transform(
-                _img_p, center=(_xc_p, _yc_p),
-                output_shape=(_n_radii, 360),
-                radius_range=(_rmin_p, _rmax_p))
+            _pb, _prr, _roi_lo, _roi_hi = overlay_polar_roi(
+                _img_p, _xc_p, _yc_p, boundary_radii, uncertainty,
+                rmin_final=result.get("rmin_final"),
+                rmax_pixel=_rmax_p)
+            logger.debug("  polar ROI = [%.1f, %.1f] px", _roi_lo, _roi_hi)
         plot_boundary_overlay(
             image=_ovl_img,
             xc=_ovl_xc,
