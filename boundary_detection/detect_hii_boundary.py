@@ -10,8 +10,8 @@ from typing import Optional, Dict
 import yaml
 import logging
 
-from .find_stable_boundary import find_stable_boundary
-from .bootstrap_boundary import bootstrap_boundary_uncertainty
+from boundary_detection.find_stable_boundary import find_stable_boundary
+from boundary_detection.bootstrap_boundary import bootstrap_boundary_uncertainty
 
 logger = logging.getLogger("hii_boundary")
 
@@ -95,6 +95,10 @@ def _save_result_h5(result: dict, path: Path):
         "boundary_uncertainty": "每角度 1σ 不确定度（像素），shape=(360,) 或 None",
         "bootstrap_boundaries": "全部有效 bootstrap 迭代边界，shape=(N,360)",
         "bootstrap_has_stable": "各 bootstrap 迭代是否找到稳定区，shape=(N,)",
+        "bootstrap_mean_cost": "各迭代选中边界的平均路径代价（本迭代自身噪声实现的 cost map），shape=(N,)",
+        "bootstrap_total_cost": "各迭代选中边界的总路径代价，shape=(N,)",
+        "bootstrap_boundary_contrast": "各迭代选中边界的边界对比度（中位），shape=(N,)",
+        "bootstrap_mean_radius": "各迭代边界平均半径（像素），shape=(N,)",
         "xc": "检测中心 x 坐标（像素）",
         "yc": "检测中心 y 坐标（像素）",
         "rmax": "搜索半径上限（像素）",
@@ -343,6 +347,11 @@ def detect_hii_boundary(
     if bootstrap_result is not None:
         result['bootstrap_boundaries'] = bootstrap_result['bootstrap_boundaries']
         result['bootstrap_has_stable'] = bootstrap_result.get('bootstrap_has_stable')
+        # 逐迭代评估指标（本迭代自身噪声实现下的 DP 解代价等），用于 MAD 剔除合理性评估
+        _bm = bootstrap_result.get('bootstrap_metrics') or {}
+        for _k in ('mean_cost', 'total_cost', 'boundary_contrast', 'mean_radius'):
+            if _k in _bm:
+                result[f'bootstrap_{_k}'] = np.asarray(_bm[_k], dtype=float)
         result['scenario'] = bootstrap_result['scenario']
         result['correction_applied'] = bootstrap_result['correction_applied']
 
@@ -361,7 +370,7 @@ def detect_hii_boundary(
         # Outlier 剔除（可配置）
         n_outliers = 0
         if _outlier_removal:
-            from .bootstrap_boundary import remove_outliers_mad
+            from boundary_detection.bootstrap_boundary import remove_outliers_mad
             mask = remove_outliers_mad(valid_bounds, k=_outlier_k)
             n_outliers = len(mask) - np.sum(mask)
             if n_outliers > 0:

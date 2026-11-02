@@ -89,9 +89,11 @@ def _run_one_bootstrap(args: tuple) -> tuple:
 
     Returns
     -------
-    tuple : (i, boundary_radii)
+    tuple : (i, boundary_radii, has_stable, metrics)
+        metrics = (mean_cost, total_cost, boundary_contrast, mean_radius)，
+        选中边界在**本迭代自身噪声实现**的 cost map 上的代价与对比度。
     """
-    from .find_stable_boundary import find_stable_boundary
+    from boundary_detection.find_stable_boundary import find_stable_boundary
 
     i, xc, yc, rmax, base_image_type, seed = args
 
@@ -114,7 +116,18 @@ def _run_one_bootstrap(args: tuple) -> tuple:
         data=boot_image, xc=xc, yc=yc, rmax=rmax,
         error_map=error_map, **algo_params,
     )
-    return i, result['boundary_radii'], result.get('has_stable_region', True)
+    # 逐迭代评估指标：本迭代自身 cost map 下的 DP 解代价（用于评估 MAD 剔除合理性）。
+    # scan 方法的顶层无 mean_cost/total_cost，在选中稳定区的 _extract_result 里
+    # （mid rmin 的 extract，与最终边界同源）；iterative 方法在顶层。
+    _ex = result.get('_extract_result') or {}
+    _radii = result.get('boundary_radii')
+    metrics = (
+        float(result.get('mean_cost', _ex.get('mean_cost', np.nan))),
+        float(result.get('total_cost', _ex.get('total_cost', np.nan))),
+        float(result.get('boundary_contrast', _ex.get('boundary_contrast', np.nan))),
+        float(np.mean(_radii)) if _radii is not None else np.nan,
+    )
+    return i, result['boundary_radii'], result.get('has_stable_region', True), metrics
 
 
 def bootstrap_boundary_uncertainty(
@@ -171,7 +184,7 @@ def bootstrap_boundary_uncertainty(
         mean_uncertainty : float or None
         max_uncertainty : float or None
     """
-    from .find_stable_boundary import find_stable_boundary
+    from boundary_detection.find_stable_boundary import find_stable_boundary
 
     # Detect scenario
     if error_map is None:
@@ -209,6 +222,10 @@ def bootstrap_boundary_uncertainty(
     n_angles = len(boundary_radii)
     all_boundaries = np.empty((n_bootstrap, n_angles))
     all_has_stable = np.ones(n_bootstrap, dtype=bool)
+    all_mean_cost = np.full(n_bootstrap, np.nan)
+    all_total_cost = np.full(n_bootstrap, np.nan)
+    all_contrast = np.full(n_bootstrap, np.nan)
+    all_mean_radius = np.full(n_bootstrap, np.nan)
 
     base_image_type = 'clean' if scenario == 'A' else 'noisy'
 
@@ -240,9 +257,13 @@ def bootstrap_boundary_uncertainty(
         _init_pool(data, error_map, algo_params, clean_image=clean_image)
         try:
             for args in tqdm(task_args, desc="Bootstrap"):
-                i, boundary, has_stable = _run_one_bootstrap(args)
+                i, boundary, has_stable, (mc, tc, con, mr) = _run_one_bootstrap(args)
                 all_boundaries[i] = boundary
                 all_has_stable[i] = has_stable
+                all_mean_cost[i] = mc
+                all_total_cost[i] = tc
+                all_contrast[i] = con
+                all_mean_radius[i] = mr
         finally:
             global _shared_data
             _shared_data = {}
@@ -253,13 +274,17 @@ def bootstrap_boundary_uncertainty(
                 initializer=_init_pool,
                 initargs=(data, error_map, algo_params, clean_image)
             ) as pool:
-                for i, boundary, has_stable in tqdm(
+                for i, boundary, has_stable, (mc, tc, con, mr) in tqdm(
                     pool.imap(_run_one_bootstrap, task_args),
                     total=n_bootstrap,
                     desc="Bootstrap"
                 ):
                     all_boundaries[i] = boundary
                     all_has_stable[i] = has_stable
+                    all_mean_cost[i] = mc
+                    all_total_cost[i] = tc
+                    all_contrast[i] = con
+                    all_mean_radius[i] = mr
         except Exception as e:
             logger.error("Bootstrap parallel failed: %s", e)
             raise
@@ -294,6 +319,12 @@ def bootstrap_boundary_uncertainty(
         'boundary_uncertainty': sigma,
         'bootstrap_boundaries': all_boundaries,
         'bootstrap_has_stable': all_has_stable,
+        'bootstrap_metrics': {
+            'mean_cost': all_mean_cost,
+            'total_cost': all_total_cost,
+            'boundary_contrast': all_contrast,
+            'mean_radius': all_mean_radius,
+        },
         'n_valid_bootstrap': n_valid,
         'n_filtered_bootstrap': n_filtered,
         'scenario': scenario,
