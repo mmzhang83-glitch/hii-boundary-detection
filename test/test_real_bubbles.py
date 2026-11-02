@@ -80,7 +80,7 @@ def overlay_polar_roi(
 ):
     """构造 overlay 不确定度 panel 的极坐标背景 ROI。
 
-    口径（design: docs/superpowers/specs/2026-11-03-overlay-polar-roi-design.md）：
+    口径（design: docs/superpowers/specs/2026-11-02-overlay-polar-roi-design.md）：
 
     - 下限 ``lo = max(0, min(rmin_final, min(boundary) - 5))``
       —— bootstrap 中位边界可低于 scan 的 ``rmin_final``（每次迭代独立扫描），
