@@ -80,6 +80,10 @@ def find_stable_boundary(
     ellipse: Optional[tuple] = None,
     contrast_min: float = 0.01,
     contrast_strip_width: int = 4,
+    significance_gate: bool = True,
+    min_f_sig: float = 0.85,
+    min_snr_consist: float = 10.0,
+    significance_k_sigma: float = 3.0,
 ) -> Dict:
     """
     稳定边界检测
@@ -105,6 +109,12 @@ def find_stable_boundary(
             max_iterations: 最大迭代次数
             consecutive_stable: 连续多少次稳定才判断收敛
         
+        显著性门限（method='scan'，需 error_map）:
+            significance_gate: 是否启用
+            min_f_sig: 角度完整度下限（默认 0.85）
+            min_snr_consist: 一致口径 SNR 下限（默认 10）
+            significance_k_sigma: f_sig 判据倍数（默认 3）
+
         扫描法专用参数 (method='scan'):
             n_steps: 扫描点数
             stable_window: 稳定区连续点数
@@ -152,6 +162,10 @@ def find_stable_boundary(
             ellipse=ellipse,
             contrast_min=contrast_min,
             contrast_strip_width=contrast_strip_width,
+            significance_gate=significance_gate,
+            min_f_sig=min_f_sig,
+            min_snr_consist=min_snr_consist,
+            significance_k_sigma=significance_k_sigma,
         )
     # 边界历史记录
     boundary_history = []
@@ -311,9 +325,11 @@ def find_stable_boundary(
         ax2.imshow(data, origin='lower', cmap='viridis',
                    norm=PowerNorm(gamma=1, vmin=vmin, vmax=vmax))
         
-        # 绘制边界
+        # 绘制边界（闭合多边形：angles 0-359，追加首点连接 359°→0°）
         x_boundary = xc + final_boundary * np.cos(final_angles)
         y_boundary = yc + final_boundary * np.sin(final_angles)
+        x_boundary = np.append(x_boundary, x_boundary[0])
+        y_boundary = np.append(y_boundary, y_boundary[0])
         ax2.plot(x_boundary, y_boundary, 'r-', linewidth=2, label='Stable Boundary')
         ax2.plot(xc, yc, 'r+', markersize=10)
         ax2.set_title('Final Stable Boundary')

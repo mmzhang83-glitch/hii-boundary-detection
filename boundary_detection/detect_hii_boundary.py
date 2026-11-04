@@ -10,8 +10,8 @@ from typing import Optional, Dict
 import yaml
 import logging
 
-from boundary_detection.find_stable_boundary import find_stable_boundary
-from boundary_detection.bootstrap_boundary import bootstrap_boundary_uncertainty
+from .find_stable_boundary import find_stable_boundary
+from .bootstrap_boundary import bootstrap_boundary_uncertainty
 
 logger = logging.getLogger("hii_boundary")
 
@@ -42,6 +42,10 @@ _DEFAULTS: Dict = {
     'selection_weight_std': 0.3,
     'contrast_min': 0.01,
     'contrast_strip_width': 4,
+    'significance_gate': True,
+    'min_f_sig': 0.85,
+    'min_snr_consist': 10.0,
+    'significance_k_sigma': 3.0,
 }
 
 
@@ -174,6 +178,10 @@ def detect_hii_boundary(
     selection_weight_std: Optional[float] = None,
     contrast_min: Optional[float] = None,
     contrast_strip_width: Optional[int] = None,
+    significance_gate: Optional[bool] = None,
+    min_f_sig: Optional[float] = None,
+    min_snr_consist: Optional[float] = None,
+    significance_k_sigma: Optional[float] = None,
     show_diagnostics: bool = False,
     showfile: Optional[Path] = None,
     save_h5_path: Optional[Path] = None,
@@ -256,6 +264,10 @@ def detect_hii_boundary(
         'selection_weight_std': selection_weight_std,
         'contrast_min': contrast_min,
         'contrast_strip_width': contrast_strip_width,
+        'significance_gate': significance_gate,
+        'min_f_sig': min_f_sig,
+        'min_snr_consist': min_snr_consist,
+        'significance_k_sigma': significance_k_sigma,
         'save_h5_path': save_h5_path,
     }
 
@@ -370,7 +382,7 @@ def detect_hii_boundary(
         # Outlier 剔除（可配置）
         n_outliers = 0
         if _outlier_removal:
-            from boundary_detection.bootstrap_boundary import remove_outliers_mad
+            from .bootstrap_boundary import remove_outliers_mad
             mask = remove_outliers_mad(valid_bounds, k=_outlier_k)
             n_outliers = len(mask) - np.sum(mask)
             if n_outliers > 0:

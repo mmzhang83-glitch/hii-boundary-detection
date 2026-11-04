@@ -244,6 +244,7 @@ def extract_circle_boundary(
         # 无误差图时使用原始梯度
         dv_map = dv_map_raw
         error_weight = None
+        polar_error_roi = None
 
     # 角度方向结构 SNR 加权：抑制纯噪声区域，保留结构化边界
     if angular_snr_weighting:
@@ -457,6 +458,7 @@ def extract_circle_boundary(
         'polar_image_full': polar_image,
         'polar_roi': polar_roi,
         'polar_smooth': polar_smooth,
+        'polar_error_roi': polar_error_roi,   # 未平滑误差 ROI（一致口径显著性用）
         'rr_roi': rr_roi,
         'score_map': score_map,
         'dv_map': dv_map,

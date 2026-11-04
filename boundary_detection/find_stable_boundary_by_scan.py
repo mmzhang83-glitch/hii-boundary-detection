@@ -16,6 +16,7 @@ from typing import Optional, Dict, List, Tuple
 from scipy.ndimage import gaussian_filter1d
 
 from .extract_circle_boundary import extract_circle_boundary
+from .boundary_significance import region_significance
 
 
 def compare_boundaries(boundary1: np.ndarray, boundary2: np.ndarray) -> float:
@@ -257,6 +258,10 @@ def find_stable_boundary_by_scan(
     ellipse: Optional[tuple] = None,
     contrast_min: float = 0.01,
     contrast_strip_width: int = 4,
+    significance_gate: bool = True,
+    min_f_sig: float = 0.85,
+    min_snr_consist: float = 10.0,
+    significance_k_sigma: float = 3.0,
 ) -> Dict:
     """
     全扫描找稳定边界
@@ -280,6 +285,10 @@ def find_stable_boundary_by_scan(
         selection_weight_cost: mean_cost 评分权重
         selection_weight_length: 稳定区长度评分权重
         selection_weight_std: 梯度方向 std 评分权重
+        significance_gate: 是否启用显著性门限（需 error_map）
+        min_f_sig: 角度完整度下限（|d|>k·SE 的角度占比），默认 0.85
+        min_snr_consist: 一致口径 SNR 下限，默认 10
+        significance_k_sigma: f_sig 判据倍数 k，默认 3
         use_fractional_scan: 是否使用分数扫描模式（椭圆先验）。True 时 rmin_start_ratio / rmax_limit_ratio 视为分数 (0~1)，转换为 rmin_scale = 1/fraction
         fractional_rmax: 分数模式下用于自动 n_steps 计算的参考 rmax。为 None 时使用 rmax
 
@@ -351,6 +360,7 @@ def find_stable_boundary_by_scan(
     stable_regions = find_all_stable_regions(diffs, stable_window, stable_threshold)
     
     has_stable_region = len(stable_regions) > 0
+    significance_info = {'applied': False, 'reason': 'no_stable_region'}
     boundary_type = None
     best_stable_region = None
     fallback_used = False
@@ -402,6 +412,55 @@ def find_stable_boundary_by_scan(
                     )
                 else:
                     info['grad_std'] = 1.0
+
+        # === 显著性门限（与 boundary_contrast 同口径的噪声传播）===
+        significance_info = {'applied': False, 'reason': ''}
+        if significance_gate and len(stable_info) >= 2:
+            if error_map is None:
+                significance_info['reason'] = 'no_error_map'
+            else:
+                sigma_radial = smoothing_fwhm / 2.355 if smoothing_fwhm > 0 else 0.0
+                sigma_angular = (cost_map_smoothing_sigma / 2.355
+                                 if cost_map_smoothing_sigma > 0 else 0.0)
+                for info in stable_info:
+                    ext = extract_results[info['mid_idx']]
+                    # 边界半径是绝对像素坐标；polar_smooth 的 ROI 从 rr_roi[0] 开始
+                    rr_roi = ext.get('rr_roi')
+                    row0 = float(rr_roi[0]) if rr_roi is not None and len(rr_roi) else 0.0
+                    sig = region_significance(
+                        ext.get('polar_smooth'),
+                        ext.get('polar_error_roi'),
+                        np.asarray(info['boundary'], dtype=float) - row0,
+                        sigma_radial=sigma_radial,
+                        sigma_angular=sigma_angular,
+                        strip_width=contrast_strip_width,
+                        k_sigma=significance_k_sigma,
+                        rising_edge=detect_rising_edge,
+                    )
+                    if sig is not None:
+                        info['f_sig'] = sig['f_sig']
+                        info['snr_consist'] = sig['snr_consist']
+                        info['se_median'] = sig['se_median']
+                scored_sig = [s for s in stable_info if 'f_sig' in s]
+                if scored_sig:
+                    kept = [s for s in scored_sig
+                            if s['f_sig'] >= min_f_sig and s['snr_consist'] >= min_snr_consist]
+                    fallback_used_sig = False
+                    if not kept:
+                        # 兜底：全部不过时保留一致口径 SNR 最高者，避免无解
+                        kept = [max(scored_sig, key=lambda s: s['snr_consist'])]
+                        fallback_used_sig = True
+                    significance_info.update({
+                        'applied': True,
+                        'min_f_sig': float(min_f_sig),
+                        'min_snr_consist': float(min_snr_consist),
+                        'n_before': len(scored_sig),
+                        'n_after': len(kept),
+                        'fallback_used': fallback_used_sig,
+                        'dropped_rmin_ratio': [float(s['rmin_ratio']) for s in scored_sig
+                                               if s not in kept],
+                    })
+                    stable_info = kept
 
         if len(stable_info) >= 2 and gradient_strip_width > 0:
             # 使用综合评分：cost + length + gradient_std
@@ -489,6 +548,7 @@ def find_stable_boundary_by_scan(
         'diffs': diffs,
         'n_iterations': n_steps,
         'scan_mode': 'fractional' if use_fractional_scan else 'pixel',
+        'significance_gate': significance_info,
     }
     if use_fractional_scan:
         result['f_min_final'] = final_rmin_ratio
@@ -574,6 +634,9 @@ def _plot_diagnostics(
                norm=PowerNorm(gamma=1, vmin=vmin, vmax=vmax))
     x_boundary = xc + final_boundary * np.cos(final_angles)
     y_boundary = yc + final_boundary * np.sin(final_angles)
+    # 闭合多边形：angles 0-359，追加首点连接 359°→0°
+    x_boundary = np.append(x_boundary, x_boundary[0])
+    y_boundary = np.append(y_boundary, y_boundary[0])
     ax3.plot(x_boundary, y_boundary, 'r-', linewidth=2, label='Stable Boundary')
     ax3.plot(xc, yc, 'r+', markersize=10)
     circle = plt.Circle((xc, yc), rmax, fill=False, color='white', linestyle='--', linewidth=1,

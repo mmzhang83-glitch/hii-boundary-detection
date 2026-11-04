@@ -93,7 +93,7 @@ def _run_one_bootstrap(args: tuple) -> tuple:
         metrics = (mean_cost, total_cost, boundary_contrast, mean_radius)，
         选中边界在**本迭代自身噪声实现**的 cost map 上的代价与对比度。
     """
-    from boundary_detection.find_stable_boundary import find_stable_boundary
+    from .find_stable_boundary import find_stable_boundary
 
     i, xc, yc, rmax, base_image_type, seed = args
 
@@ -184,7 +184,7 @@ def bootstrap_boundary_uncertainty(
         mean_uncertainty : float or None
         max_uncertainty : float or None
     """
-    from boundary_detection.find_stable_boundary import find_stable_boundary
+    from .find_stable_boundary import find_stable_boundary
 
     # Detect scenario
     if error_map is None:

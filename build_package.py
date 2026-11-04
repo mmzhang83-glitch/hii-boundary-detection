@@ -39,6 +39,7 @@ CORE_MODULES = [
     'extract_circle_boundary',
     'find_stable_boundary_by_scan',
     'find_stable_boundary',
+    'boundary_significance',
     'bootstrap_boundary',
     'detect_hii_boundary',
     'detect_hii_boundary_elliptical',

@@ -75,6 +75,9 @@ def plot_boundary_overlay(
     ax_left.imshow(image, origin='lower', cmap='viridis', vmin=vmin, vmax=vmax)
     xd = xc + r_detected * np.cos(angles)
     yd = yc + r_detected * np.sin(angles)
+    # 闭合多边形：angles 只覆盖 0-359°，追加首点连接 359°→0°
+    xd = np.append(xd, xd[0])
+    yd = np.append(yd, yd[0])
     ax_left.plot(xd, yd, color='red', linewidth=1.0, label='Detected')
 
     _poly = None
@@ -145,6 +148,11 @@ def plot_boundary_overlay(
         _pad = max(2, np.percentile(boundary_uncertainty, 95) * 0.5)
         _y_lo = max(np.min(r_lower) - _pad, 0)
         _y_hi = np.max(r_upper) + _pad
+        # ylim 与极坐标背景 extent 取并集：保证背景完整覆盖 panel
+        # （否则 ROI 半径范围小于边界范围时 panel 出现大片空白，N81 实测）
+        if polar_image is not None and polar_rr is not None:
+            _y_lo = min(_y_lo, float(polar_rr[0]))
+            _y_hi = max(_y_hi, float(polar_rr[-1]))
         # Ensure at least 10 px y-range
         if _y_hi - _y_lo < 10:
             _mid = (_y_lo + _y_hi) / 2
