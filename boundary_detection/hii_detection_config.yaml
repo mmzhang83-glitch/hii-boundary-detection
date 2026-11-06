@@ -141,9 +141,10 @@ gradient_strip_width: 3
 # mean_score 越大 → 越好（原始梯度分，未经 log 压缩，区分度更高）
 # length 越大 → 越好（更稳定的区域）
 # std 越小 → 越好（梯度方向更一致）
-selection_weight_cost: 0.4
-selection_weight_length: 0.3
-selection_weight_std: 0.3
+selection_weight_cost: 0.2
+selection_weight_length: 0.2
+selection_weight_std: 0.2
+selection_weight_f_sig: 0.4
 
 # 对比度计算条带半宽（像素）
 # 边界每侧取 contrast_strip_width 像素计算均值差异

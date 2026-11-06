@@ -162,6 +162,7 @@ def _composite_score(
       score = w_score × norm(score)       # mean_score 越大越好（原始梯度分）
             + w_len   × norm(length)       # length 越大越好
             + w_std   × (1 - norm(std))    # std 越小越好
+      + w_f_sig × norm(f_sig)        # 角向完备性越大越好（需显著性门限已计算）
 
     归一化分母为零时该项权重均分到剩余项。
 
@@ -176,10 +177,14 @@ def _composite_score(
     w_score = weights.get('score', weights.get('cost', 0.4))
     w_len = weights['length']
     w_std = weights['std']
+    w_fsig = float(weights.get('f_sig', 0.0) or 0.0)
 
     scores = np.array([s.get('mean_score', 0.0) for s in stable_info])
     lengths = np.array([s['indices'][1] - s['indices'][0] + 1 for s in stable_info])
     stds = np.array([s.get('grad_std', 1.0) for s in stable_info])
+    fsigs = np.array([s.get('f_sig', np.nan) for s in stable_info], dtype=float)
+    if w_fsig > 0 and not np.all(np.isfinite(fsigs)):
+        w_fsig = 0.0  # 门限未运行或个体缺值时该项不参与
 
     def _normalize_minmax(values, invert=False):
         """min-max normalize to [0, 1], optionally invert (1 - norm)."""
@@ -194,8 +199,13 @@ def _composite_score(
     std_norm, std_ok = _normalize_minmax(stds, invert=True)         # std越小越好
 
     # 处理归一化无效的情况（所有值相同 → 权重均分）
-    ok_flags = {'score': score_ok, 'length': len_ok, 'std': std_ok}
-    w_eff = {'score': w_score, 'length': w_len, 'std': w_std}
+    if w_fsig > 0:
+        fsig_norm, fsig_ok = _normalize_minmax(fsigs, invert=False)
+    else:
+        fsig_norm, fsig_ok = np.zeros_like(scores), 0.0
+
+    ok_flags = {'score': score_ok, 'length': len_ok, 'std': std_ok, 'f_sig': fsig_ok}
+    w_eff = {'score': w_score, 'length': w_len, 'std': w_std, 'f_sig': w_fsig}
 
     for key, ok in ok_flags.items():
         if ok < 0.5:
@@ -209,7 +219,8 @@ def _composite_score(
         info['score'] = float(
             w_eff['score'] * score_norm[i] +
             w_eff['length'] * len_norm[i] +
-            w_eff['std'] * std_norm[i]
+            w_eff['std'] * std_norm[i] +
+            w_eff.get('f_sig', 0.0) * fsig_norm[i]
         )
         info['score_detail'] = {
             'score_raw': float(scores[i]),
@@ -250,9 +261,10 @@ def find_stable_boundary_by_scan(
     coherence_sigma: float = 3.0,
     detect_rising_edge: bool = True,
     gradient_strip_width: int = 3,
-    selection_weight_cost: float = 0.4,
-    selection_weight_length: float = 0.3,
-    selection_weight_std: float = 0.3,
+    selection_weight_cost: float = 0.2,
+    selection_weight_length: float = 0.2,
+    selection_weight_std: float = 0.2,
+    selection_weight_f_sig: float = 0.4,
     use_fractional_scan: bool = False,
     fractional_rmax: Optional[float] = None,
     ellipse: Optional[tuple] = None,
@@ -468,6 +480,7 @@ def find_stable_boundary_by_scan(
                 'score': selection_weight_cost,
                 'length': selection_weight_length,
                 'std': selection_weight_std,
+                'f_sig': selection_weight_f_sig,
             }
             stable_scored = _composite_score(stable_info, weights)
             best_stable_region = max(stable_scored, key=lambda x: x['score'])
