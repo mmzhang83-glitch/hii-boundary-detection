@@ -274,6 +274,7 @@ def find_stable_boundary_by_scan(
     min_f_sig: float = 0.85,
     min_snr_consist: float = 10.0,
     significance_k_sigma: float = 3.0,
+    cost_normalization: str = "log",
 ) -> Dict:
     """
     全扫描找稳定边界
@@ -354,6 +355,7 @@ def find_stable_boundary_by_scan(
             detect_rising_edge=detect_rising_edge,
             ellipse=ellipse,
             contrast_strip_width=contrast_strip_width,
+            cost_normalization=cost_normalization,
         )
 
         # 保存缓存供下次使用

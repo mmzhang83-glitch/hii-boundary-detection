@@ -218,14 +218,19 @@ pixel_dr = 2.0              # Sobel 核有效径向距离（像素）
 score(r, θ) = G(r, θ)² / pixel_dr    (G > 0)
 score(r, θ) = 0                       (G ≤ 0)
 
-cost(r, θ) = -log( score(r,θ) / Σscore + ε )
+u(r, θ) = (log score − min log score) / (max log score − min log score)   # cost_normalization: log
+u(r, θ) = rank(score) / (N − 1)                                            # cost_normalization: rank
+
+cost(r, θ) = 1 − u(r, θ)        (G > 0)
+cost(r, θ) = 1.1                (G ≤ 0)
 ```
 
 - `G²` 强化强梯度，抑制弱梯度
 - `/pixel_dr` 归一化到单位像素距离
 - 负梯度（亮→暗）置零，因为 HII 区边界是从暗到亮的正梯度
-- `-log` 将 score 转换为 cost：强梯度 → 低 cost
-- `ε = 1e-10` 防止 log(0)
+- `u` 把 score 归一化到 [0,1] 后取 `1 − u`：强梯度 → 低 cost
+- `cost_normalization` 两种口径：`log`（论文版，在 log 上做 min-max，压动态范围）与
+  `rank`（秩百分位，抗离群点，避免少数极强边把刻度撑满、弱边被压成同一档）；v2 起默认 `rank`
 
 **Python 包**：`numpy`
 

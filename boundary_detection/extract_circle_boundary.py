@@ -100,6 +100,40 @@ def generate_gaussian_ring_image(
     return img
 
 
+def _normalize_scores(scores: np.ndarray, mode: str = "log") -> np.ndarray:
+    """把有效 score 归一化到 [0, 1]。
+
+    mode:
+        "log"  —— 论文版：在 log(score) 上做 min-max（压缩动态范围）
+        "rank" —— 秩百分位：order/(n-1)，抗离群点，对绝对量级不敏感
+
+    常数输入或空输入返回全 0（与旧行为一致）。
+    """
+    scores = np.asarray(scores, dtype=float)
+    if scores.size == 0:
+        return scores
+
+    if mode == "log":
+        epsilon = 1e-10
+        log_scores = np.log(scores + epsilon)
+        lo = float(np.min(log_scores))
+        hi = float(np.max(log_scores))
+        if hi - lo <= 0:
+            return np.zeros_like(scores)
+        return (log_scores - lo) / (hi - lo)
+
+    if mode == "rank":
+        n = scores.size
+        if n <= 1 or float(np.max(scores) - np.min(scores)) <= 0:
+            return np.zeros_like(scores)
+        order = np.argsort(np.argsort(scores, kind="stable"), kind="stable")
+        return order.astype(float) / (n - 1)
+
+    raise ValueError(
+        f"cost_normalization must be 'log' or 'rank', got {mode!r}"
+    )
+
+
 def extract_circle_boundary(
     data: np.ndarray,
     xc: float,
@@ -120,6 +154,7 @@ def extract_circle_boundary(
     detect_rising_edge: bool = True,
     ellipse: Optional[tuple] = None,
     contrast_strip_width: int = 4,
+    cost_normalization: str = "log",
 ) -> Dict:
     """
     从图像提取圆内像素值分布的边界
@@ -142,6 +177,8 @@ def extract_circle_boundary(
         cached_polar: 缓存的极坐标图像（shape: (num_radii_samples, 360)），
                       非None时跳过极坐标变换直接使用缓存结果
         detect_rising_edge: 是否检测上升沿（True=正梯度，False=负梯度），默认True
+        cost_normalization: score→cost 的归一化方式，'log'（论文版，默认）
+                            或 'rank'（秩百分位，抗离群点）
     
     返回:
         包含边界信息的字典
@@ -281,17 +318,11 @@ def extract_circle_boundary(
     if len(valid_scores) == 0:
         cost_map = np.ones_like(score_map) * 10.0
     else:
-        epsilon = 1e-10
-        log_scores = np.log(valid_scores + epsilon)
-        
-        min_log = np.min(log_scores)
-        max_log = np.max(log_scores)
-        
         normalized_score_map = np.zeros_like(score_map)
-        if (max_log - min_log) > 0:
-            normalized_log = (np.log(score_map[growth_mask] + epsilon) - min_log) / (max_log - min_log)
-            normalized_score_map[growth_mask] = normalized_log
-        
+        normalized_score_map[growth_mask] = _normalize_scores(
+            score_map[growth_mask], mode=cost_normalization
+        )
+
         base_cost = 1e-6
         cost_map = (1.0 - normalized_score_map) + base_cost
         cost_map[~growth_mask] = 1.1

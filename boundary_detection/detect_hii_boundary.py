@@ -47,6 +47,7 @@ _DEFAULTS: Dict = {
     'min_f_sig': 0.85,
     'min_snr_consist': 10.0,
     'significance_k_sigma': 3.0,
+    'cost_normalization': 'rank',
 }
 
 
@@ -141,6 +142,9 @@ def _save_result_h5(result: dict, path: Path):
                 ds.attrs["description"] = DESCRIPTIONS.get(key, "")
             except (TypeError, ValueError):
                 f.attrs[f"skipped_{key}"] = str(type(val).__name__)
+        # 记录本次使用的 cost 归一化方式（可追溯 log / rank）
+        _params = result.get("_resolved_params") or {}
+        f.attrs["cost_normalization"] = str(_params.get("cost_normalization", "unknown"))
     logger.info("Saved result to %s", path)
 
 
@@ -184,6 +188,7 @@ def detect_hii_boundary(
     min_f_sig: Optional[float] = None,
     min_snr_consist: Optional[float] = None,
     significance_k_sigma: Optional[float] = None,
+    cost_normalization: Optional[str] = None,
     show_diagnostics: bool = False,
     showfile: Optional[Path] = None,
     save_h5_path: Optional[Path] = None,
@@ -271,6 +276,7 @@ def detect_hii_boundary(
         'min_f_sig': min_f_sig,
         'min_snr_consist': min_snr_consist,
         'significance_k_sigma': significance_k_sigma,
+        'cost_normalization': cost_normalization,
         'save_h5_path': save_h5_path,
     }
 

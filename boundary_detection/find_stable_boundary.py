@@ -85,6 +85,7 @@ def find_stable_boundary(
     min_f_sig: float = 0.85,
     min_snr_consist: float = 10.0,
     significance_k_sigma: float = 3.0,
+    cost_normalization: str = "log",
 ) -> Dict:
     """
     稳定边界检测
@@ -168,6 +169,7 @@ def find_stable_boundary(
             min_f_sig=min_f_sig,
             min_snr_consist=min_snr_consist,
             significance_k_sigma=significance_k_sigma,
+            cost_normalization=cost_normalization,
         )
     # 边界历史记录
     boundary_history = []
@@ -201,6 +203,7 @@ def find_stable_boundary(
             detect_rising_edge=detect_rising_edge,
             ellipse=ellipse,
             contrast_strip_width=contrast_strip_width,
+            cost_normalization=cost_normalization,
         )
 
         # 保存缓存供下次使用（仅首次需要从结果中提取）
