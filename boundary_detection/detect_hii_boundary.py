@@ -48,6 +48,7 @@ _DEFAULTS: Dict = {
     'min_snr_consist': 10.0,
     'significance_k_sigma': 3.0,
     'cost_normalization': 'rank',
+    'bootstrap_mode_method': 'mode',
 }
 
 
@@ -121,7 +122,11 @@ def _save_result_h5(result: dict, path: Path):
         "mean_uncertainty": "平均 1σ 不确定度（像素）",
         "max_uncertainty": "最大 1σ 不确定度（像素）",
         "n_valid_bootstrap": "有效 bootstrap 迭代数",
-        "n_filtered_bootstrap": "被过滤的 bootstrap 迭代数（稳定区+MAD）",
+        "n_filtered_bootstrap": "被过滤的 bootstrap 迭代数（稳定区+众数族之外）",
+        "mode_share": "众数族占比 = 众数族成员数/参与聚类迭代数；低值表示该边界对噪声不稳定",
+        "mode_bandwidth_ratio": "众数聚类最终带宽 / 自估尺度 σ0（平台检验选出的倍数）",
+        "n_modes": "众数聚类在该带宽下识别的峰数（≥2 成员的族数）",
+        "mode_scale": "自估尺度 σ0 = 各迭代到第 5 近邻距离的中位数（像素）",
     }
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -293,6 +298,8 @@ def detect_hii_boundary(
     # Extract outlier removal params (not passed to find_stable_boundary)
     _outlier_removal = params.pop('outlier_removal', True)
     _outlier_k = params.pop('outlier_k', 3.0)
+    # 'mode' = 形状空间众数族（默认）；'mad' = 旧的行中位 MAD（向后兼容）
+    _mode_method = params.pop('bootstrap_mode_method', 'mode')
 
     # Remove elliptical-only params (not used in circular mode)
     params.pop('f_min_start_ratio', None)
@@ -388,19 +395,43 @@ def detect_hii_boundary(
         n_total = len(all_bounds)
         n_filtered_stable = n_total - n_all_valid
 
-        # Outlier 剔除（可配置）
+        # 众数族筛选（可配置）：形状空间聚类，锚定 clean 探测解
         n_outliers = 0
-        if _outlier_removal:
-            from .bootstrap_boundary import remove_outliers_mad
-            mask = remove_outliers_mad(valid_bounds, k=_outlier_k)
-            n_outliers = len(mask) - np.sum(mask)
-            if n_outliers > 0:
-                logger.info("Bootstrap: removed %d outlier iterations (k=%.1f)", n_outliers, _outlier_k)
-            valid_bounds = valid_bounds[mask]
+        mode_info = None
+        if _outlier_removal and len(valid_bounds) >= 3:
+            if _mode_method == 'mad':
+                from .bootstrap_boundary import remove_outliers_mad
+                mask = remove_outliers_mad(valid_bounds, k=_outlier_k)
+                n_outliers = len(mask) - int(np.sum(mask))
+                if n_outliers > 0:
+                    logger.info("Bootstrap: removed %d outlier iterations (MAD k=%.1f)",
+                                n_outliers, _outlier_k)
+                valid_bounds = valid_bounds[mask]
+            else:
+                from .bootstrap_boundary import cluster_boundary_modes
+                mode_info = cluster_boundary_modes(
+                    valid_bounds, reference=stable_result.get('boundary_radii'))
+                mask = mode_info['mask']
+                n_outliers = len(mask) - int(np.sum(mask))
+                logger.info("Bootstrap: mode family keeps %d/%d iterations (share=%.2f, h=%.2fσ0, %d modes)",
+                            int(mask.sum()), len(mask), mode_info['share'],
+                            mode_info['bandwidth_ratio'], mode_info['n_modes'])
+                valid_bounds = valid_bounds[mask]
 
         # 用 MAD 过滤后的边界计算中位数和不确定性
         median_radii = np.median(valid_bounds, axis=0)
         result['boundary_radii'] = median_radii
+        # 众数族统计（可复现性指标：占比低 ⇒ 该边界对噪声不稳定）
+        if mode_info is not None:
+            result['mode_share'] = mode_info['share']
+            result['mode_bandwidth_ratio'] = mode_info['bandwidth_ratio']
+            result['n_modes'] = mode_info['n_modes']
+            result['mode_scale'] = mode_info['scale']
+        else:
+            result['mode_share'] = None
+            result['mode_bandwidth_ratio'] = None
+            result['n_modes'] = None
+            result['mode_scale'] = None
         result['boundary_x'] = xc + median_radii * np.cos(result['boundary_angles'])
         result['boundary_y'] = yc + median_radii * np.sin(result['boundary_angles'])
 

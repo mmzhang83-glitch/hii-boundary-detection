@@ -51,6 +51,146 @@ def remove_outliers_mad(data: np.ndarray, k: float = 3.0) -> np.ndarray:
     return np.abs(modified_z) <= k
 
 
+
+def _pairwise_rms(a: np.ndarray, b: Optional[np.ndarray] = None) -> np.ndarray:
+    """逐角 RMS 距离矩阵（行两两）。"""
+    if b is None:
+        b = a
+    aa = np.einsum('ij,ij->i', a, a)
+    bb = np.einsum('ij,ij->i', b, b)
+    d2 = aa[:, None] + bb[None, :] - 2.0 * (a @ b.T)
+    np.maximum(d2, 0.0, out=d2)
+    return np.sqrt(d2 / a.shape[1])
+
+
+def _mean_shift(points: np.ndarray, h: float, max_iter: int = 100,
+                tol: float = 1e-4) -> np.ndarray:
+    x = points.copy()
+    for _ in range(max_iter):
+        d = _pairwise_rms(x)
+        w = np.exp(-0.5 * (d / h) ** 2)
+        xn = (w @ x) / w.sum(axis=1, keepdims=True)
+        shift = float(np.sqrt(np.mean((xn - x) ** 2, axis=1)).max())
+        x = xn
+        if shift < tol:
+            break
+    return x
+
+
+def _peak_labels(x: np.ndarray, h: float) -> np.ndarray:
+    """把收敛点按 0.25h 归并成峰，按密度从高到低编号。"""
+    d = _pairwise_rms(x)
+    rho = np.exp(-0.5 * (d / h) ** 2).sum(axis=1)
+    labels = -np.ones(len(x), dtype=int)
+    used = np.zeros(len(x), dtype=bool)
+    k = 0
+    for i in np.argsort(-rho):
+        if used[i]:
+            continue
+        m = (d[i] <= 0.25 * h) & (~used)
+        labels[m] = k
+        used |= m
+        k += 1
+    return labels
+
+
+def cluster_boundary_modes(boundaries: np.ndarray,
+                           reference: Optional[np.ndarray] = None,
+                           k_neighbors: int = 5,
+                           n_bandwidths: int = 1,
+                           bandwidth_range=(1.0, 1.0),
+                           ) -> Dict:
+    """在形状空间里找边界众数（self-tuning 带宽 + mean-shift + 平台检验）。
+
+    不预设“多近算同一条边界”的绝对阈值：带宽取样本到第 k 近邻距离的
+    中位数 σ0（样本自身的逐角抖动尺度）。bandwidth_range/n_bandwidths
+    可改为扫描多个带宽做平台检验（runs/2026-11-10-mad-redesign 已验证
+    [0.5, 3]σ0 内众数半径变化 ≤0.07 px，除 S141 外）。
+
+    Parameters
+    ----------
+    boundaries : np.ndarray, shape (n, n_angles)
+        每次 bootstrap 迭代的逐角半径。
+    reference : np.ndarray, optional
+        clean 单次探测的边界。给定则取“包含该解的那一族”为众数族
+        （锚定众数）；否则取成员最多的族。
+    k_neighbors : int
+        自估尺度用的近邻序号（默认 5）。
+    n_bandwidths : int
+        带宽扫描档数。
+
+    Returns
+    -------
+    dict
+        mask : 布尔数组，众数族成员
+        boundary : 族内逐角中位数
+        sigma : 族内逐角标准差
+        share : 族成员占比 = len(mask) / n
+        bandwidth_ratio : 最终带宽 / σ0
+        n_modes : 该带宽下识别的峰数（≥2 成员）
+        mode_sizes : 各峰成员数（降序）
+        scale : σ0
+    """
+    boundaries = np.atleast_2d(np.asarray(boundaries, dtype=float))
+    n = len(boundaries)
+    all_mask = np.ones(n, dtype=bool)
+    if n < 3:
+        return dict(mask=all_mask, boundary=np.median(boundaries, axis=0),
+                    sigma=np.std(boundaries, axis=0), share=1.0,
+                    bandwidth_ratio=1.0, n_modes=1, mode_sizes=[n], scale=0.0)
+
+    d = _pairwise_rms(boundaries)
+    k = int(min(max(k_neighbors, 1), n - 1))
+    kth = np.sort(d, axis=1)[:, k]
+    scale = float(np.median(kth))
+    if not np.isfinite(scale) or scale <= 0:
+        # 所有迭代逐位相同（或数值上无差别）
+        return dict(mask=all_mask, boundary=np.median(boundaries, axis=0),
+                    sigma=np.std(boundaries, axis=0), share=1.0,
+                    bandwidth_ratio=1.0, n_modes=1, mode_sizes=[n], scale=scale)
+
+    hs = np.linspace(bandwidth_range[0], bandwidth_range[1], n_bandwidths) * scale
+    masks = []
+    infos = []
+    for h in hs:
+        x = _mean_shift(boundaries, float(h))
+        labels = _peak_labels(x, float(h))
+        sizes = np.bincount(labels[labels >= 0])
+        if reference is not None:
+            target = np.asarray(reference, dtype=float)
+            best_label, best_dist = None, np.inf
+            for lab in range(len(sizes)):
+                m = labels == lab
+                if not np.any(m):
+                    continue
+                dist = float(np.sqrt(np.mean((np.median(boundaries[m], axis=0) - target) ** 2)))
+                if dist < best_dist:
+                    best_label, best_dist = lab, dist
+            mask = labels == best_label if best_label is not None else all_mask
+        else:
+            mask = labels == int(np.argmax(sizes)) if len(sizes) else all_mask
+        masks.append(mask)
+        infos.append(dict(h=float(h), n_modes=int(np.sum(sizes >= 2)),
+                          mode_sizes=[int(v) for v in np.sort(sizes)[::-1]],
+                          n_members=int(mask.sum())))
+
+    # 平台检验：族大小随带宽饱和后不再增长；取“刚达到饱和的最小带宽”
+    # （不预设像素阈值——平台起点由族大小自己决定，避免大带宽过度合并）
+    sizes = np.array([m.sum() for m in masks])
+    best_i = int(np.argmax(sizes == sizes.max()))
+
+    mask = masks[best_i]
+    members = boundaries[mask]
+    return dict(mask=mask,
+                boundary=np.median(members, axis=0),
+                sigma=np.std(members, axis=0),
+                share=float(mask.sum()) / n,
+                bandwidth_ratio=float(hs[best_i] / scale),
+                n_modes=infos[best_i]['n_modes'],
+                mode_sizes=infos[best_i]['mode_sizes'],
+                scale=scale)
+
+
 # 子进程全局变量，由 _init_pool 设置
 _shared_data = {}
 
