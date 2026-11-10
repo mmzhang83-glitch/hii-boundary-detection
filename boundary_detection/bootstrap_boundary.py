@@ -78,20 +78,25 @@ def _mean_shift(points: np.ndarray, h: float, max_iter: int = 100,
 
 
 def _peak_labels(x: np.ndarray, h: float) -> np.ndarray:
-    """把收敛点按 0.25h 归并成峰，按密度从高到低编号。"""
+    """把收敛点按单链接层次聚类归并成峰（阈值 0.5h），按成员数从多到少编号。
+
+    收敛点之间的残余距离来自 mean-shift 早停与浮点误差（典型 0.05–0.3 px）；
+    若用固定半径的贪心归并，稍大的残差会把一个峰拆成许多单点簇，
+    导致"众数族"只剩 1 个成员。单链接聚类对残差更稳健。
+    """
+    from scipy.cluster.hierarchy import fcluster, linkage
+    from scipy.spatial.distance import squareform
+
+    n = len(x)
+    if n < 2:
+        return np.zeros(n, dtype=int)
     d = _pairwise_rms(x)
-    rho = np.exp(-0.5 * (d / h) ** 2).sum(axis=1)
-    labels = -np.ones(len(x), dtype=int)
-    used = np.zeros(len(x), dtype=bool)
-    k = 0
-    for i in np.argsort(-rho):
-        if used[i]:
-            continue
-        m = (d[i] <= 0.25 * h) & (~used)
-        labels[m] = k
-        used |= m
-        k += 1
-    return labels
+    z = linkage(squareform(d, checks=False), method="single")
+    raw = fcluster(z, t=0.5 * h, criterion="distance")
+    sizes = np.bincount(raw)
+    order = np.argsort(-sizes[1:]) + 1
+    remap = {int(lab): k for k, lab in enumerate(order)}
+    return np.array([remap.get(int(v), -1) for v in raw], dtype=int)
 
 
 def cluster_boundary_modes(boundaries: np.ndarray,

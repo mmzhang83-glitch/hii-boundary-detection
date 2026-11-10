@@ -409,8 +409,7 @@ def detect_hii_boundary(
                 valid_bounds = valid_bounds[mask]
             else:
                 from .bootstrap_boundary import cluster_boundary_modes
-                mode_info = cluster_boundary_modes(
-                    valid_bounds, reference=stable_result.get('boundary_radii'))
+                mode_info = cluster_boundary_modes(valid_bounds)
                 mask = mode_info['mask']
                 n_outliers = len(mask) - int(np.sum(mask))
                 logger.info("Bootstrap: mode family keeps %d/%d iterations (share=%.2f, h=%.2fσ0, %d modes)",
