@@ -197,6 +197,29 @@ def cluster_boundary_modes(boundaries: np.ndarray,
 
 
 # 子进程全局变量，由 _init_pool 设置
+# 这些参数由 bootstrap 自己传入（大数组/显示/椭圆专用），不进入算法参数透传
+_ALGO_EXCLUDED = {
+    'data', 'xc', 'yc', 'rmax', 'error_map', 'showfile', 'show_diagnostics',
+    'use_fractional_scan', 'fractional_rmax', 'ellipse',
+    'stability_threshold', 'max_iterations', 'consecutive_stable',
+}
+
+
+def algo_param_keys():
+    """返回 bootstrap 需要透传给 find_stable_boundary 的参数名。
+
+    从函数签名推导，避免硬编码清单漏参数：历史清单曾漏掉
+    ``cost_normalization`` / ``significance_*`` / ``selection_weight_*``，
+    使 bootstrap 迭代退回函数默认值、与单次检测口径不一致。
+    """
+    import inspect
+
+    from .find_stable_boundary import find_stable_boundary
+
+    return [k for k in inspect.signature(find_stable_boundary).parameters
+            if k not in _ALGO_EXCLUDED]
+
+
 _shared_data = {}
 
 
@@ -376,15 +399,7 @@ def bootstrap_boundary_uncertainty(
 
     # 准备算法参数（只包含 kwargs 中实际传入的参数，None 不覆盖默认值）
     # 注意：outlier_removal 和 outlier_k 不在此列表中，它们只在 detect_hii_boundary.py 中使用
-    _algo_keys = [
-        'method', 'smoothing_fwhm', 'cost_map_smoothing_sigma',
-        'gradient_smoothing_sigma', 'boundary_smoothing_sigma',
-        'rmin_start_ratio', 'rmin_min_pixels', 'rmax_limit_ratio',
-        'angular_snr_weighting', 'angular_snr_sigma',
-        'coherence_penalty_weight', 'coherence_sigma',
-        'detect_rising_edge',
-        'n_steps', 'stable_window', 'stable_threshold', 'fallback',
-    ]
+    _algo_keys = algo_param_keys()
     algo_params = {k: v for k in _algo_keys
                    if (v := kwargs.get(k)) is not None}
 
