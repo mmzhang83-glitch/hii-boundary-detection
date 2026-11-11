@@ -12,6 +12,7 @@ Usage:
 
 import argparse
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -84,18 +85,38 @@ BUNDLED_DATA_SOURCE = 'test_plots_real'
 
 # --- Version Resolution ---
 
+def _version_from_root_setup():
+    """py/setup.py 的 version= 是唯一权威版本号。"""
+    setup_py = SOURCE_DIR / 'setup.py'
+    if not setup_py.exists():
+        return None
+    m = re.search(r"^\s*version\s*=\s*['\"]([^'\"]+)['\"]",
+                  setup_py.read_text(), re.M)
+    return m.group(1) if m else None
+
+
 def _resolve_version(explicit_version=None):
-    """Resolve version: explicit > git describe --tags > '0.1.0'."""
+    """版本优先级：显式 --version > py/setup.py > 最近的 vX.Y.Z tag > 0.1.0。
+
+    旧实现直接取 `git describe --tags --abbrev=0`，遇到 `v2-rank-normalization`
+    这类非数字 tag 会被 _sanitize_version 洗成 "2"，从而生成 version='3' 之类的
+    错误版本号。现在以 setup.py 为准，tag 仅在形如 v1.2.3 时兜底。
+    """
     if explicit_version:
         return explicit_version.lstrip('v')
+
+    v = _version_from_root_setup()
+    if v:
+        return v
 
     try:
         result = subprocess.run(
             ['git', 'describe', '--tags', '--abbrev=0'],
             capture_output=True, text=True, cwd=SOURCE_DIR,
         )
-        if result.returncode == 0 and result.stdout.strip():
-            return result.stdout.strip().lstrip('v')
+        tag = result.stdout.strip().lstrip('v') if result.returncode == 0 else ''
+        if re.match(r'^\d+\.\d+', tag):
+            return tag
     except FileNotFoundError:
         pass
 
@@ -103,9 +124,8 @@ def _resolve_version(explicit_version=None):
 
 
 def _sanitize_version(v):
-    """PEP 440 清洗：保留前导数字段（'1-submitted' -> '1'），否则 '0.1.0'。"""
-    import re as _re
-    m = _re.match(r'^(\d+(?:\.\d+)*)', v)
+    """PEP 440 清洗：只接受 X.Y[.Z]，否则退回 0.1.0（不再截断成单个 "2"）。"""
+    m = re.match(r'^(\d+(?:\.\d+)+)', str(v))
     return m.group(1) if m else '0.1.0'
 
 
