@@ -86,6 +86,46 @@ def _resolve_params(
     return resolved
 
 
+def _uncertainty_sigmas(family_bounds, all_valid_bounds, median_radii, correction=1.0):
+    """Two per-angle uncertainty estimates around the reported boundary.
+
+    The bootstrap produces several boundary modes.  The reported boundary is the
+    per-angle median of the largest mode family, and there are two different
+    questions one can ask about its uncertainty:
+
+    sigma_f   -- how tightly do the iterations *inside* the family agree?
+                 Precision of the boundary within the dominant mode; it shrinks
+                 when the family is small or tight.
+    sigma_tot -- how far do *all* stable iterations scatter from the reported
+                 boundary?  Iterations that land in another mode contribute at
+                 full weight, so a low ``mode_share`` shows up as a large value.
+
+    Parameters
+    ----------
+    family_bounds : ndarray, shape (n_family, n_angles)
+        Bootstrap iterations belonging to the selected mode family.
+    all_valid_bounds : ndarray, shape (n_valid, n_angles)
+        Every bootstrap iteration that found a stable region, *before* mode
+        clustering (other modes included, unstable iterations excluded).
+    median_radii : ndarray, shape (n_angles,)
+        Reported boundary (per-angle median of the mode family).
+    correction : float
+        Scenario-B ``1/sqrt(2)`` factor, applied to both estimates.
+
+    Returns
+    -------
+    sigma_f, sigma_tot : ndarray, shape (n_angles,)
+    """
+    family_bounds = np.asarray(family_bounds, dtype=float)
+    all_valid_bounds = np.asarray(all_valid_bounds, dtype=float)
+    median_radii = np.asarray(median_radii, dtype=float)
+
+    sigma_f = np.std(family_bounds, axis=0) * correction
+    deviation = all_valid_bounds - median_radii[None, :]
+    sigma_tot = np.sqrt(np.mean(deviation ** 2, axis=0)) * correction
+    return sigma_f, sigma_tot
+
+
 # ---------------------------------------------------------------------------
 # HDF5 save helper
 # ---------------------------------------------------------------------------
@@ -99,7 +139,8 @@ def _save_result_h5(result: dict, path: Path):
         "boundary_angles": "对应角度（弧度，0→2π），shape=(360,)",
         "boundary_x": "边界笛卡尔 x 坐标（像素），shape=(360,)",
         "boundary_y": "边界笛卡尔 y 坐标（像素），shape=(360,)",
-        "boundary_uncertainty": "每角度 1σ 不确定度（像素），shape=(360,) 或 None",
+        "boundary_uncertainty": "每角度 1σ 不确定度（像素，σ_tot：全部有稳定区的迭代相对报告边界的 RMS），shape=(360,) 或 None",
+        "boundary_uncertainty_mode": "每角度 1σ 不确定度（像素，σ_f：众数族内标准差），shape=(360,) 或 None",
         "bootstrap_boundaries": "全部有效 bootstrap 迭代边界，shape=(N,360)",
         "bootstrap_has_stable": "各 bootstrap 迭代是否找到稳定区，shape=(N,)",
         "bootstrap_mean_cost": "各迭代选中边界的平均路径代价（本迭代自身噪声实现的 cost map），shape=(N,)",
@@ -239,8 +280,15 @@ def detect_hii_boundary(
         boundary_x, boundary_y : Cartesian coordinates (360,)
         xc, yc, rmax : center and search radius
         boundary_uncertainty : per-angle 1sigma (360,) or None
+            sigma_tot: RMS deviation of all stable bootstrap iterations from the
+            reported boundary (includes iterations in other modes)
+        boundary_uncertainty_mode : per-angle 1sigma (360,) or None
+            sigma_f: standard deviation inside the selected mode family
         bootstrap_boundaries : all bootstrap boundaries (N, 360)
         mean_uncertainty, max_uncertainty : float or None
+            summary of sigma_tot
+        mean_uncertainty_mode, max_uncertainty_mode : float or None
+            summary of sigma_f
         scenario : 'A' | 'B' | 'C'
         correction_applied : bool
         rmin_final : float
@@ -395,12 +443,16 @@ def detect_hii_boundary(
         n_total = len(all_bounds)
         n_filtered_stable = n_total - n_all_valid
 
+        # 预聚类集合（只剔除"没有稳定区"的迭代）：σ_tot 的分母用这一份，
+        # 族外成员必须保留，否则又退回族内精度。
+        all_valid_bounds = valid_bounds.copy()
+
         # 众数族筛选（可配置）：形状空间聚类，锚定 clean 探测解
         n_outliers = 0
         mode_info = None
         if _outlier_removal and len(valid_bounds) >= 3:
             if _mode_method == 'mad':
-                from .bootstrap_boundary import remove_outliers_mad
+                from bootstrap_boundary import remove_outliers_mad
                 mask = remove_outliers_mad(valid_bounds, k=_outlier_k)
                 n_outliers = len(mask) - int(np.sum(mask))
                 if n_outliers > 0:
@@ -408,7 +460,7 @@ def detect_hii_boundary(
                                 n_outliers, _outlier_k)
                 valid_bounds = valid_bounds[mask]
             else:
-                from .bootstrap_boundary import cluster_boundary_modes
+                from bootstrap_boundary import cluster_boundary_modes
                 mode_info = cluster_boundary_modes(valid_bounds)
                 mask = mode_info['mask']
                 n_outliers = len(mask) - int(np.sum(mask))
@@ -434,25 +486,36 @@ def detect_hii_boundary(
         result['boundary_x'] = xc + median_radii * np.cos(result['boundary_angles'])
         result['boundary_y'] = yc + median_radii * np.sin(result['boundary_angles'])
 
-        # 不确定性：在 MAD 剔除之后重新计算
+        # 不确定性：两套口径
+        #   sigma_f   —— 众数族内标准差（边界在主导模态内的精度）
+        #   sigma_tot —— 全部有稳定区的迭代相对报告边界的 RMS（含落在别的模态里的风险）
         correction = 1.0 / np.sqrt(2.0) if bootstrap_result.get('correction_applied') else 1.0
-        sigma_raw = np.std(valid_bounds, axis=0)
-        sigma = sigma_raw * correction
-        result['boundary_uncertainty'] = sigma
-        result['mean_uncertainty'] = float(np.mean(sigma))
-        result['max_uncertainty'] = float(np.max(sigma))
+        sigma_f, sigma_tot = _uncertainty_sigmas(
+            valid_bounds, all_valid_bounds, median_radii, correction=correction
+        )
+        result['boundary_uncertainty'] = sigma_tot
+        result['boundary_uncertainty_mode'] = sigma_f
+        result['mean_uncertainty'] = float(np.mean(sigma_tot))
+        result['max_uncertainty'] = float(np.max(sigma_tot))
+        result['mean_uncertainty_mode'] = float(np.mean(sigma_f))
+        result['max_uncertainty_mode'] = float(np.max(sigma_f))
         result['n_valid_bootstrap'] = len(valid_bounds)
         result['n_filtered_bootstrap'] = n_filtered_stable + n_outliers
 
         mu = result['mean_uncertainty']
-        logger.info("Bootstrap: scenario %s, %d/%d valid (stable filter %d, MAD filter %d), mean σ=%.2f px, max σ=%.2f px",
-                      result['scenario'], len(valid_bounds), n_total,
-                      n_filtered_stable, n_outliers, mu, result['max_uncertainty'])
+        logger.info("Bootstrap: scenario %s, %d/%d valid (stable filter %d, mode filter %d), "
+                    "σ_tot=%.2f px (max %.2f), σ_f=%.2f px",
+                    result['scenario'], len(valid_bounds), n_total,
+                    n_filtered_stable, n_outliers, mu, result['max_uncertainty'],
+                    result['mean_uncertainty_mode'])
     else:
         result['boundary_uncertainty'] = None
+        result['boundary_uncertainty_mode'] = None
         result['bootstrap_boundaries'] = np.empty((0, len(stable_result['boundary_radii'])))
         result['mean_uncertainty'] = None
         result['max_uncertainty'] = None
+        result['mean_uncertainty_mode'] = None
+        result['max_uncertainty_mode'] = None
         result['scenario'] = 'C' if error_map is None else 'no_bootstrap'
         result['correction_applied'] = False
 
