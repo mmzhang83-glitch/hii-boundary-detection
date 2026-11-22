@@ -37,6 +37,8 @@ def plot_boundary_overlay(
     show_expected: bool = True,
     polar_image: np.ndarray = None,
     polar_rr: np.ndarray = None,
+    unc_legend_scale: float = 1.0,
+    unc_legend_unit: str = "px",
 ) -> Path:
     """Overlay: full image + zoom + optional uncertainty panel.
 
@@ -45,6 +47,10 @@ def plot_boundary_overlay(
     polar_image, polar_rr : ndarray or None
         Original-resolution polar ROI and radial grid for uncertainty panel
         background.  Only used when boundary_uncertainty is given.
+    unc_legend_scale, unc_legend_unit : float, str
+        Multiplier and unit for the mean-uncertainty shown in the legend only
+        (e.g. ``1.2, 'arcsec'`` to print px as arcsec).  The band itself is
+        always drawn in the same units as ``r_detected``.
     """
     from matplotlib.patches import Polygon
     from matplotlib.gridspec import GridSpec
@@ -138,10 +144,10 @@ def plot_boundary_overlay(
                        extent=[0, 360, polar_rr[0], polar_rr[-1]],
                        aspect='auto', vmin=v1, vmax=v2, zorder=0)
 
-        _mu = float(np.mean(boundary_uncertainty))
+        _mu = float(np.mean(boundary_uncertainty)) * unc_legend_scale
         ax3.plot(angle_deg, r_detected, 'r-', linewidth=1.5, label='Boundary')
         ax3.fill_between(angle_deg, r_lower, r_upper, alpha=0.3, color='pink',
-                         label=f'±1σ (mean={_mu:.2f} px)')
+                         label=f'±1σ (mean={_mu:.2f} {unc_legend_unit})')
         ax3.set_xlabel('Angle (deg)')
         ax3.set_ylabel('Radius (pixels)')
         ax3.set_xlim(0, 360)

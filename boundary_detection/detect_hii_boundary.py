@@ -452,7 +452,7 @@ def detect_hii_boundary(
         mode_info = None
         if _outlier_removal and len(valid_bounds) >= 3:
             if _mode_method == 'mad':
-                from bootstrap_boundary import remove_outliers_mad
+                from .bootstrap_boundary import remove_outliers_mad
                 mask = remove_outliers_mad(valid_bounds, k=_outlier_k)
                 n_outliers = len(mask) - int(np.sum(mask))
                 if n_outliers > 0:
@@ -460,7 +460,7 @@ def detect_hii_boundary(
                                 n_outliers, _outlier_k)
                 valid_bounds = valid_bounds[mask]
             else:
-                from bootstrap_boundary import cluster_boundary_modes
+                from .bootstrap_boundary import cluster_boundary_modes
                 mode_info = cluster_boundary_modes(valid_bounds)
                 mask = mode_info['mask']
                 n_outliers = len(mask) - int(np.sum(mask))

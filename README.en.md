@@ -56,7 +56,8 @@ from boundary_detection import detect_hii_boundary
 
 result = detect_hii_boundary(data, xc=150, yc=150, rmax=80)
 print(result["boundary_radii"])        # (360,) boundary radii per angle
-print(result["boundary_uncertainty"])   # (360,) 1σ uncertainty per angle
+print(result["boundary_uncertainty"])        # (360,) sigma_tot: RMS over all stable iterations
+print(result["boundary_uncertainty_mode"])   # (360,) sigma_f: within the dominant shape family
 ```
 
 ---
@@ -90,7 +91,7 @@ Input: 2D image data + center (xc,yc) + search radius rmax
 [6] Bootstrap ────────── N noise resamples → re-detect → per-angle std = 1σ
   │                       multiprocessing parallel
   ▼
-Output: boundary_radii, boundary_uncertainty, boundary_x/y
+Output: boundary_radii, boundary_uncertainty (sigma_tot) / boundary_uncertainty_mode (sigma_f), boundary_x/y
 ```
 
 ### Step 1: Polar Transform

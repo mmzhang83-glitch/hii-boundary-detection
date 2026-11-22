@@ -56,7 +56,8 @@ from boundary_detection import detect_hii_boundary
 
 result = detect_hii_boundary(data, xc=150, yc=150, rmax=80)
 print(result["boundary_radii"])       # (360,) 边界半径
-print(result["boundary_uncertainty"])  # (360,) 1σ 误差
+print(result["boundary_uncertainty"])       # (360,) σ_tot：全部稳定迭代的 RMS 误差
+print(result["boundary_uncertainty_mode"])  # (360,) σ_f：众数族内误差（配合 mode_share 读）
 ```
 
 ---
@@ -90,7 +91,7 @@ print(result["boundary_uncertainty"])  # (360,) 1σ 误差
 [6] Bootstrap ─── N 次噪声重采样 → 重新检测 → 逐角度 std = 1σ
   │               multiprocessing 并行
   ▼
-输出: boundary_radii, boundary_uncertainty, boundary_x/y
+输出: boundary_radii, boundary_uncertainty(σ_tot)/boundary_uncertainty_mode(σ_f), boundary_x/y
 ```
 
 ### 第一步：极坐标变换
