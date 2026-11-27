@@ -33,16 +33,53 @@ python -c "from boundary_detection import detect_hii_boundary; print('OK')"
 
 #### Run Tests
 
-```bash
-# Synthetic model test (Sharp Step, skip bootstrap for fast verification)
-python test/run_test_plan.py --model "Sharp Step" --bootstrap-n 0
+Tests are plain scripts inside `test/`; run them from the cloned repository root
+(the `test` package name collides with the Python standard library, so
+`python -m test.…` does not work — always use the path form).
 
-# All synthetic model tests
+```bash
+# 28 synthetic cases (Table 3/4 of the paper)
 python test/run_test_plan.py
 
-# Quick smoke test
-python test/quick_test.py --skip-real
+# 13 real targets, offline, from the bundled images (Table 6 of the paper)
+python test/run_test_plan_real.py
+
+# End-to-end smoke test: 2 synthetic models + 1 real target
+python test/quick_test.py
+python test/quick_test.py --skip-real     # synthetic only
 ```
+
+`test/run_test_plan_real.py` uses the thirteen pre-downsampled Spitzer GLIMPSE
+8 µm images shipped in `test/test_data/certify13/` (16 MB, cleaned image + noise
+map per target), so it needs no network access and no preprocessing step. The
+original download → preprocess → detect pipeline is still available:
+
+```bash
+python test/run_test_plan_real.py --download
+```
+
+Only the certified numbers of the paper (Table 6) are reproduced by the bundled
+route; the full pipeline downloads the same mosaics from IRSA and re-derives the
+cleaned images.
+
+#### Reproduce the paper tables
+
+```bash
+# Table 3/4 — 28 synthetic cases (≈ 73 min with 100 bootstraps)
+python test/run_test_plan.py --bootstrap-n 100
+
+# Table 6 — 13 real targets (≈ 40 min with 100 bootstraps)
+python test/certify_13.py --out certify13_out
+# → certify13_out/certify_13_results.csv, certify13_out/table6_rows.tex
+
+# fast spot check on a single target
+python test/certify_13.py --only N3 --n-bootstrap 20 --out /tmp/quick
+```
+
+`certify_13.py` accepts `--sources`, `--data-dir`, `--config`, `--out`,
+`--n-bootstrap`, `--rmax-scale`, `--only` and `--no-plots`. Each target writes
+`<out>/<T>/<T>_result.h5`, an overlay PNG, a pipeline PNG and `summary.json`;
+the run ends with a CSV and paste-ready LaTeX rows for Table 6.
 
 Dependencies: `numpy>=1.24,<2` `scipy` `matplotlib` `astropy` `pyyaml` `scikit-image` `astroquery` `watroo`
 Python ≥ 3.10

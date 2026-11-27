@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""快速流程测试：Sigmoid + Gaussian Ring 合成模型 + Real pipeline。
+"""Quick end-to-end check: two synthetic models + one real target.
 
 Usage:
-    python quick_test.py              # 运行全部 3 个测试
-    python quick_test.py --skip-real  # 跳过 real pipeline
+    python quick_test.py              # all three checks (synthetic + real)
+    python quick_test.py --skip-real  # synthetic only
+
+The real-data check uses the packaged 13-target certification data (N3, the
+smallest target) with a small bootstrap count, so it needs no network access and
+finishes in seconds.
 """
 
 import subprocess
@@ -14,9 +18,13 @@ from pathlib import Path
 _HERE = Path(__file__).parent
 
 TESTS = [
-    ("Sigmoid", ["python", "run_test_plan.py", "--model", "Sigmoid"]),
-    ("Gaussian Ring", ["python", "run_test_plan.py", "--model", "Gaussian Ring"]),
-    ("Real Pipeline", ["python", "run_test_plan_real.py"]),
+    ("Sigmoid", [sys.executable, "run_test_plan.py",
+                 "--model", "Sigmoid", "--bootstrap-n", "20"]),
+    ("Gaussian Ring", [sys.executable, "run_test_plan.py",
+                       "--model", "Gaussian Ring", "--bootstrap-n", "20"]),
+    ("Real Pipeline", [sys.executable, "run_test_plan_real.py",
+                       "--only", "N3", "--n-bootstrap", "20",
+                       "--out", str(_HERE / "test_plots_real" / "quick_test")]),
 ]
 
 
@@ -27,7 +35,7 @@ def main() -> int:
 
     for name, cmd in TESTS:
         if skip_real and name == "Real Pipeline":
-            print(f"\n⏭  Skipping: {name}\n")
+            print(f"\n\u23ed  Skipping: {name}\n")
             continue
 
         total += 1
@@ -51,7 +59,7 @@ def main() -> int:
     if failed:
         print(f"Failed: {', '.join(failed)}")
         return 1
-    print("All tests passed ✅")
+    print("All tests passed")
     return 0
 
 

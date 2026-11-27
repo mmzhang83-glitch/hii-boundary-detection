@@ -11,6 +11,8 @@ dist/
 
 # Large binary data files (hydrated at install time)
 *.fits
+# ...except the 13-target certify data shipped with the test suite
+!test/test_data/certify13/*.fits
 
 # Test output (can regenerate)
 test/test_plots/

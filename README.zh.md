@@ -33,16 +33,50 @@ python -c "from boundary_detection import detect_hii_boundary; print('导入成�
 
 #### 运行测试
 
-```bash
-# 合成模型测试（Sharp Step 模型，跳过 bootstrap 快速验证）
-python test/run_test_plan.py --model "Sharp Step" --bootstrap-n 0
+测试都是 `test/` 下的普通脚本，请在克隆出来的仓库根目录下按路径运行
+（`test` 与 Python 标准库同名，`python -m test.…` 不可用）：
 
-# 全部合成模型测试
+```bash
+# 28 个合成 case（论文 Table 3/4）
 python test/run_test_plan.py
 
-# 快速验证
-python test/quick_test.py --skip-real
+# 13 个真实目标，离线，用包内图像（论文 Table 6）
+python test/run_test_plan_real.py
+
+# 端到端冒烟：2 个合成模型 + 1 个真实目标
+python test/quick_test.py
+python test/quick_test.py --skip-real     # 只跑合成部分
 ```
+
+`test/run_test_plan_real.py` 默认使用 `test/test_data/certify13/` 里自带的 13 套
+斯皮策 GLIMPSE 8 µm 图（已降采样，16 MB，每个目标一张 clean 图 + 一张噪声图），
+不需要联网、也不需要做预处理。完整的"下载 → 预处理 → 检测"流程仍然保留：
+
+```bash
+python test/run_test_plan_real.py --download
+```
+
+包内路线复现的是论文 Table 6 的证认数值；完整流程会从 IRSA 下载同一批 mosaic，
+自行重新生成 clean 图。
+
+#### 复现论文表格
+
+```bash
+# Table 3/4 —— 28 个合成 case（bootstrap=100，约 73 分钟）
+python test/run_test_plan.py --bootstrap-n 100
+
+# Table 6 —— 13 个真实目标（bootstrap=100，约 40 分钟）
+python test/certify_13.py --out certify13_out
+# → certify13_out/certify_13_results.csv、certify13_out/table6_rows.tex
+
+# 单个目标的快速抽查
+python test/certify_13.py --only N3 --n-bootstrap 20 --out /tmp/quick
+```
+
+`certify_13.py` 支持 `--sources`、`--data-dir`、`--config`、`--out`、
+`--n-bootstrap`、`--rmax-scale`、`--only`、`--no-plots`。每个目标会写
+`<out>/<T>/<T>_result.h5`、overlay PNG、pipeline PNG 与 `summary.json`；
+跑完输出 Table 6 的 CSV 与可直接粘贴的 LaTeX 行。
 
 依赖：`numpy>=1.24,<2` `scipy` `matplotlib` `astropy` `pyyaml` `scikit-image` `astroquery` `watroo`
 Python ≥ 3.10

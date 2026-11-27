@@ -68,7 +68,12 @@ TEST_MODULES = [
     'test_real_bubbles',
     'run_test_plan_real',
     'quick_test',
+    'certify_13',
 ]
+
+# Certify data shipped with the test suite: 13 cleaned+sigma FITS pairs (~16 MB)
+CERTIFY_DATA_SRC = SOURCE_DIR / 'test_data' / 'certify13'
+CERTIFY_DATA_DST = TEST_PATH / 'test_data' / 'certify13'
 
 # Additional files to copy as-is (configs etc.)
 COPY_FILES = ['hii_detection_config.yaml']
@@ -189,6 +194,10 @@ setup(
     ],
     python_requires='>=3.10',
     include_package_data=True,
+    package_data={{
+        'test': ['data/*.fits', 'data/*.json', '*.yaml'],
+        '{PKG_NAME}': ['data/catalog/*.csv', 'data/images/*.json'],
+    }},
 )
 '''
     (PACKAGE_DIR / 'setup.py').write_text(setup_content)
@@ -251,6 +260,27 @@ def _write_test_init_py():
     """Write minimal __init__.py for test package."""
     (TEST_PATH / '__init__.py').write_text('# boundary_detection test suite\n')
     print('  generated: test/__init__.py')
+
+
+def _copy_certify_data():
+    """Copy the 13-target certify data (test_data/certify13) into package/test/.
+
+    These are the already-downsampled cleaned + sigma FITS pairs and the source
+    list; they let ``test/certify_13.py`` reproduce Table 6 offline.
+    """
+    if not CERTIFY_DATA_SRC.is_dir():
+        print(f'  skipped certify data (source not found: {CERTIFY_DATA_SRC})')
+        return
+    CERTIFY_DATA_DST.mkdir(parents=True, exist_ok=True)
+    n = 0
+    total = 0
+    for src in sorted(CERTIFY_DATA_SRC.iterdir()):
+        if src.is_file():
+            dst = CERTIFY_DATA_DST / src.name
+            shutil.copy2(src, dst)
+            n += 1
+            total += src.stat().st_size
+    print(f'  copied certify data: {n} files ({total / 1e6:.1f} MB)')
 
 
 def _copy_data_files():
@@ -424,6 +454,10 @@ def main():
     # Bundle data files
     print('bundling data files...')
     _copy_data_files()
+
+    # Certify data (13 real targets, Table 6 reproduction)
+    print('bundling certify data...')
+    _copy_certify_data()
 
     # Install
     if not args.no_install:

@@ -668,7 +668,10 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
     p = argparse.ArgumentParser(
-        description="Run full real-data pipeline: catalog → download → preprocess → detect → report"
+        description=("Real-data validation. By default runs the offline 13-target "
+                     "certification shipped with the package (paper Table 6); use "
+                     "--download for the full catalog -> download -> preprocess "
+                     "pipeline.")
     )
     p.add_argument(
         "--config", type=str, default="test_config_real.yaml",
@@ -678,7 +681,39 @@ if __name__ == "__main__":
         "--only-plot", action="store_true", default=None,
         help="Skip all computation, regenerate plots and HTML from saved data",
     )
+    p.add_argument(
+        "--download", action="store_true",
+        help="run the original network pipeline (catalog -> download -> preprocess)",
+    )
+    p.add_argument(
+        "--packaged", action="store_true",
+        help="force the offline 13-target certification (default when test_data exists)",
+    )
+    p.add_argument(
+        "--n-bootstrap", type=int, default=100,
+        help="bootstrap iterations for the offline certification (default: 100)",
+    )
+    p.add_argument(
+        "--out", type=str, default=str(Path("test_plots_real") / "certify13"),
+        help="output directory for the offline certification",
+    )
+    p.add_argument(
+        "--only", type=str, default=None,
+        help="comma-separated subset of targets (offline mode)",
+    )
     args = p.parse_args()
+
+    _data_json = (Path(__file__).resolve().parent / "test_data" / "certify13"
+                  / "sources_13.json")
+    _offline = args.packaged or (not args.download and not args.only_plot
+                                 and _data_json.exists())
+    if _offline:
+        from certify_13 import main as certify_main
+        sys.argv = ["certify_13", "--n-bootstrap", str(args.n_bootstrap),
+                    "--out", args.out]
+        if args.only:
+            sys.argv += ["--only", args.only]
+        raise SystemExit(certify_main())
 
     result = run_test_plan_real(config_path=args.config, only_plot=args.only_plot)
     print(f"\nReport: {result['report_html']}")
