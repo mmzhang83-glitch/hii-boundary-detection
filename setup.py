@@ -18,7 +18,7 @@ setup(
     python_requires='>=3.10',
     include_package_data=True,
     package_data={
-        'test': ['data/*.fits', 'data/*.json', '*.yaml'],
+        'test': ['test_data/certify13/*.fits', 'test_data/certify13/*.json', '*.yaml'],
         'boundary_detection': ['data/catalog/*.csv', 'data/images/*.json'],
     },
 )

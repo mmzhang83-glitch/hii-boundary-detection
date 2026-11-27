@@ -1,0 +1,6 @@
+include README.zh.md
+include README.en.md
+recursive-include test *.yaml
+recursive-include test/test_data *
+recursive-include boundary_detection/data/catalog *.csv
+recursive-include boundary_detection/data/images *.json

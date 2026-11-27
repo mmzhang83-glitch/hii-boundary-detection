@@ -195,7 +195,7 @@ setup(
     python_requires='>=3.10',
     include_package_data=True,
     package_data={{
-        'test': ['data/*.fits', 'data/*.json', '*.yaml'],
+        'test': ['test_data/certify13/*.fits', 'test_data/certify13/*.json', '*.yaml'],
         '{PKG_NAME}': ['data/catalog/*.csv', 'data/images/*.json'],
     }},
 )
@@ -376,6 +376,13 @@ def _ensure_doc_files():
                 print(f'  doc: test/{filename} (copied from source)')
             else:
                 print(f'  doc: test/{filename} — MISSING (create manually)')
+
+    # MANIFEST.in — required for sdist to carry the bundled certify data
+    manifest_src = SOURCE_DIR / 'MANIFEST.in'
+    manifest_dst = PACKAGE_DIR / 'MANIFEST.in'
+    if manifest_src.exists():
+        shutil.copy2(manifest_src, manifest_dst)
+        print('  doc: MANIFEST.in')
 
 
 # --- Install ---
