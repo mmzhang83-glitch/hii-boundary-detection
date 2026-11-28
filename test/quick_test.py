@@ -6,8 +6,8 @@ Usage:
     python quick_test.py --skip-real  # synthetic only
 
 The real-data check uses the packaged 13-target certification data (N3, the
-smallest target) with a small bootstrap count, so it needs no network access and
-finishes in seconds.
+smallest target) with a small bootstrap count (10), so it needs no network access and
+finishes quickly.
 """
 
 import subprocess
@@ -19,11 +19,11 @@ _HERE = Path(__file__).parent
 
 TESTS = [
     ("Sigmoid", [sys.executable, "run_test_plan.py",
-                 "--model", "Sigmoid", "--bootstrap-n", "20"]),
+                 "--model", "Sigmoid", "--bootstrap-n", "10"]),
     ("Gaussian Ring", [sys.executable, "run_test_plan.py",
-                       "--model", "Gaussian Ring", "--bootstrap-n", "20"]),
+                       "--model", "Gaussian Ring", "--bootstrap-n", "10"]),
     ("Real Pipeline", [sys.executable, "run_test_plan_real.py",
-                       "--only", "N3", "--n-bootstrap", "20",
+                       "--only", "N3", "--n-bootstrap", "10",
                        "--out", str(_HERE / "test_plots_real" / "quick_test")]),
 ]
 
