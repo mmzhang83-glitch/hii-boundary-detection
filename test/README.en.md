@@ -4,7 +4,7 @@
 
 ### Synthetic Model Tests (run_test_plan.py)
 
-Runs 4 standard test types on 4 synthetic HII region models.
+Runs 7 scenario types (baseline, noise 10 %/30 %, centre offset 10/30/50 %, rmax=150) on 7 synthetic HII region models; the paper uses the four in bold.
 
 | Model | Radial Profile | Tunable Parameters |
 |-------|---------------|-------------------|
@@ -16,20 +16,41 @@ Runs 4 standard test types on 4 synthetic HII region models.
 | Test Type | Purpose | Bootstrap | Pass Criteria |
 |-----------|---------|:---------:|---------------|
 | baseline | Clean image, no noise | disabled | MRE < 2.0 px |
-| noise | Noise sweep (5–100% of signal amplitude) | N iterations | MRE < 5.0 px |
+| noise | Additive Gaussian noise, 10 % and 30 % of the signal amplitude | N iterations | MRE < 5.0 px |
 | center | Center offset sensitivity (10–50%) | N iterations | report only |
 | rmax | Search radius sensitivity (150 px) | N iterations | report only |
 
 ### Real Data Tests (run_test_plan_real.py)
 
-Runs the full pipeline (catalog → download → preprocess → detect → report) on GLIMPSE 8μm images of 5 bubbles from Churchwell+ (2006).
+By default this runs the offline 13-target certification on the Spitzer GLIMPSE
+8 µm images bundled in `test_data/certify13/` (see below) and reproduces the
+paper's Table 6. The original network pipeline — catalog → download →
+preprocess → detect → report — is still available with `--download`.
+
+### Bundled certify data (`test_data/certify13/`)
+
+| File | Content |
+|---|---|
+| `<T>_cleaned_ds{ds}.fits` | point-source-cleaned 8 µm mosaic (float32, WCS preserved) |
+| `<T>_sigma_ds{ds}.fits` | per-pixel 1σ noise map for the same array |
+| `sources_13.json` | glon/glat, catalog semimajor axis, search radius, and the downsample factor used |
+
+Thirteen targets from Churchwell+ (2006), 16 MB in total. `ds` is the factor
+applied when the paper's run was made (9 targets at 1, N115 at 2, N119/N81/N131
+at 4); the arrays are shipped already downsampled, so feeding them back into the
+pipeline yields `ds = 1` and no further resampling. `certify_13.py` asserts this.
+
+`certify_13.py` reproduces the paper's Table 6 (mean radius, σ_f, σ_tot,
+σ_tot/r̄, mode share) and writes both a CSV and paste-ready LaTeX rows.
 
 ## Code Structure
 
 ```
 ├── run_test_plan.py              # Synthetic model test orchestrator
 ├── run_test_plan_elliptical.py   # Elliptical prior test orchestrator
-├── run_test_plan_real.py         # Real data full-pipeline orchestrator
+├── run_test_plan_real.py         # Real data: offline 13 targets, or --download
+├── certify_13.py                 # 13-target certification → Table 6 CSV/LaTeX
+├── test_data/certify13/          # 13 cleaned images + noise maps + sources_13.json
 ├── quick_test.py                 # Quick smoke test (Sigmoid + Gaussian + Real)
 ├── test_models.py                # Synthetic model definitions
 ├── test_generators.py            # Radial profiles + 2D image generation
@@ -51,18 +72,19 @@ Runs the full pipeline (catalog → download → preprocess → detect → repor
 ## Usage
 
 ```bash
-# Synthetic models
-python run_test_plan.py                          # All tests
-python run_test_plan.py --model "Sigmoid"        # Specific model
-python run_test_plan.py --bootstrap-n 0          # Skip bootstrap (fastest)
+# All commands are run from the repository root (see the top-level README)
+python test/run_test_plan.py                     # 7 models × 7 scenarios
+python test/run_test_plan.py --model Sigmoid     # one model family
+python test/run_test_plan.py --bootstrap-n 0     # skip bootstrap (fastest)
 
 # Real data
-python run_test_plan_real.py                     # Full pipeline
-python run_test_plan_real.py --only-plot         # Re-plot only
+python test/run_test_plan_real.py                # offline 13 targets
+python test/run_test_plan_real.py --download     # catalog → download → preprocess
+python test/run_test_plan_real.py --only-plot    # re-plot saved results
 
 # Quick verification
-python quick_test.py                             # All
-python quick_test.py --skip-real                 # Skip real data
+python test/quick_test.py                        # 2 synthetic + 1 real
+python test/quick_test.py --skip-real            # skip real data
 ```
 
 ### CLI Parameters (run_test_plan.py)

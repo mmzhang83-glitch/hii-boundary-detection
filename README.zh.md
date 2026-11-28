@@ -8,22 +8,20 @@ HII 区（电离氢区）边界自动检测与不确定性估计。
 
 ## 安装
 
-```bash
-cd package
-pip install -e .
-```
-
 ### 从 GitHub 安装
 
 ```bash
-# 方式一：直接 pip 安装
+# 仅安装库：只把 boundary_detection 装进 site-packages，不含测试脚本
 pip install git+https://github.com/mmzhang83-glitch/hii-boundary-detection.git
 
-# 方式二：克隆后安装
+# 库 + 随包测试脚本与图像（要跑论文测试必须用这种方式）
 git clone https://github.com/mmzhang83-glitch/hii-boundary-detection.git
 cd hii-boundary-detection
-pip install -e .
+pip install .
 ```
+
+`pip install git+…` 只安装库，`test/` 下的脚本与十三张随包图像只在 clone 里才有。
+下面的测试命令都要在克隆出来的仓库根目录执行。
 
 #### 验证安装
 
@@ -61,11 +59,18 @@ python test/run_test_plan_real.py --download
 
 #### 复现论文表格
 
-```bash
-# Table 3/4 —— 28 个合成 case（bootstrap=100，约 73 分钟）
-python test/run_test_plan.py --bootstrap-n 100
+两套测试都用 `test/test_config*.yaml` 里的 `seed: 43` 与 `bootstrap_n: 100`，
+论文数字就是这组参数产出的。实测（Apple M4，14 核，10 个 bootstrap 进程）：
+合成套件约 63 分钟，真实目标约 32 分钟。
 
-# Table 6 —— 13 个真实目标（bootstrap=100，约 40 分钟）
+```bash
+# Table 3/4 —— 28 个合成 case（论文的 4 个模型 × 7 个场景）
+python test/run_test_plan.py --model Sigmoid --bootstrap-n 100
+python test/run_test_plan.py --model Gaussian --bootstrap-n 100
+
+# Table 6 —— 13 个真实目标，离线（默认 bootstrap 100）
+python test/run_test_plan_real.py
+# 或等价的独立驱动：
 python test/certify_13.py --out certify13_out
 # → certify13_out/certify_13_results.csv、certify13_out/table6_rows.tex
 
@@ -402,6 +407,12 @@ result = detect_hii_boundary_elliptical(
 
 针对 Spitzer GLIMPSE 8μm 图像中 Churchwell+ (2006) 的 bubble 目录。
 
+两种路径：
+
+- **离线（默认，Table 6 用的就是这条）** —— `python test/run_test_plan_real.py`
+  直接跑 `test/test_data/certify13/` 里十三张预清洗好的目标。
+- **完整流程** —— `python test/run_test_plan_real.py --download` 走下面五步，从星表查询开始。
+
 ### 整体流程
 
 ```
@@ -412,7 +423,7 @@ result = detect_hii_boundary_elliptical(
 [5] test_report.py             → HTML 报告
 ```
 
-统一入口：`python run_test_plan_real.py`
+统一入口：`python test/run_test_plan_real.py --download`
 
 ### 预处理：点源去除
 
@@ -495,18 +506,17 @@ I_down = gaussian_filter(cleaned, sigma=downsamp/2)[::downsamp, ::downsamp]
 
 ## 运行测试
 
+所有测试命令都在克隆出来的仓库根目录执行（见上文「运行测试」）；
+`python -m test…` 不能用，因为这个名称与标准库的 `test` 包冲突。
+
 ```bash
-# 合成模型测试
-python run_test_plan.py                          # 全部 4 模型 × 4 测试类型
-python run_test_plan.py --model "Sigmoid"        # 仅 Sigmoid
-python run_test_plan.py --bootstrap-n 0          # 跳过 Bootstrap（最快）
-
-# 真实数据
-python run_test_plan_real.py                     # 全流程
-python run_test_plan_real.py --only-plot         # 仅重绘图
-
-# 打包后快速验证
-python quick_test.py                             # Sigmoid + Gaussian + Real
+python test/run_test_plan.py                     # 7 个合成模型 × 7 个场景
+python test/run_test_plan.py --model Sigmoid     # 只跑一个模型族
+python test/run_test_plan.py --bootstrap-n 0     # 跳过 bootstrap（最快）
+python test/run_test_plan_real.py                # 13 个目标，离线
+python test/run_test_plan_real.py --download     # 星表 → 下载 → 预处理
+python test/run_test_plan_real.py --only-plot    # 仅重绘已保存结果
+python test/quick_test.py                        # 2 合成 + 1 真实，约 17 分钟
 ```
 
 ---
@@ -524,18 +534,25 @@ boundary_detection/                # 核心包
 ├── find_global_optimal_boundary.py  # 极坐标变换
 ├── bootstrap_boundary.py          # Bootstrap 误差
 ├── hii_detection_config.yaml      # 算法参数
-└── data/                          # 捆绑数据（catalog + FITS）
+└── data/                          # 捆绑的星表 CSV + 图像清单
 
 test/                              # 测试套件
-├── test_models.py                 # 4 种合成模型生成器
+├── test_models.py                 # 7 种合成模型生成器
+├── test_generators.py             # 径向剖面 + 二维图像生成
 ├── test_runner.py                 # baseline/noise/center/rmax
+├── test_runner_elliptical.py      # 椭圆先验测试
+├── test_analysis.py               # 期望边界 + MRE/RMS 指标
 ├── test_diagnostics.py            # 诊断图（overlay/pipeline/error）
 ├── test_report.py                 # MD + HTML 报告
 ├── run_test_plan.py               # 合成测试编排
-├── run_test_plan_real.py          # 真实数据全流程编排
+├── run_test_plan_elliptical.py    # 椭圆测试编排
+├── run_test_plan_real.py          # 真实数据：默认离线 13 目标，--download 走旧流程
+├── certify_13.py                  # 13 目标证认 → Table 6 的 CSV/LaTeX
+├── test_data/certify13/           # 13 张 clean 图 + 噪声图 + sources_13.json
 ├── preprocess_glimpse.py          # à trous 小波点源去除
 ├── fetch_bubble_catalog.py        # Vizier 星表查询
 ├── download_glimpse_images.py     # IRSA SIA 下载
 ├── test_real_bubbles.py           # 真实图像检测
-└── quick_test.py                  # 快速流程测试
+├── quick_test.py                  # 快速流程测试
+└── test_config*.yaml              # 测试参数（seed 43、bootstrap 100）
 ```

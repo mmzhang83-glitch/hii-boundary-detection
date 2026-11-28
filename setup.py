@@ -2,7 +2,7 @@ from setuptools import setup, find_packages
 
 setup(
     name='boundary_detection',
-    version='0.5.0',
+    version='0.5.1',
     description='HII region stable boundary detection with bootstrap uncertainty',
     packages=find_packages(),
     install_requires=[
@@ -18,7 +18,7 @@ setup(
     python_requires='>=3.10',
     include_package_data=True,
     package_data={
-        'test': ['test_data/certify13/*.fits', 'test_data/certify13/*.json', '*.yaml'],
-        'boundary_detection': ['data/catalog/*.csv', 'data/images/*.json'],
+        'test': ['test_data/certify13/*.fits', 'test_data/certify13/*.json', '*.yaml', '*.md'],
+        'boundary_detection': ['hii_detection_config.yaml', 'data/catalog/*.csv', 'data/images/*.json'],
     },
 )

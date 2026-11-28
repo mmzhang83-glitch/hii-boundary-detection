@@ -8,22 +8,21 @@ A full-pipeline algorithm based on **polar transform + Sobel gradient + Viterbi 
 
 ## Installation
 
-```bash
-cd package
-pip install -e .
-```
-
 ### Install from GitHub
 
 ```bash
-# Option 1: Direct pip install
+# Library only: installs the boundary_detection package, no test scripts
 pip install git+https://github.com/mmzhang83-glitch/hii-boundary-detection.git
 
-# Option 2: Clone then install
+# Library + bundled tests and images (required to run the paper tests)
 git clone https://github.com/mmzhang83-glitch/hii-boundary-detection.git
 cd hii-boundary-detection
-pip install -e .
+pip install .
 ```
+
+`pip install git+…` installs the library into site-packages only; the `test/`
+scripts and the thirteen bundled mosaics are only present in a clone. Run the
+test commands below from the cloned repository root.
 
 #### Verify Installation
 
@@ -64,11 +63,19 @@ cleaned images.
 
 #### Reproduce the paper tables
 
-```bash
-# Table 3/4 — 28 synthetic cases (≈ 73 min with 100 bootstraps)
-python test/run_test_plan.py --bootstrap-n 100
+Both suites use `seed: 43` and `bootstrap_n: 100` from `test/test_config*.yaml`,
+which is what the published numbers were produced with. Wall-clock on an Apple
+M4 (14 cores, 10 bootstrap workers): ≈ 63 min for the synthetic suite and
+≈ 32 min for the real targets.
 
-# Table 6 — 13 real targets (≈ 40 min with 100 bootstraps)
+```bash
+# Table 3/4 — 28 synthetic cases (4 paper models × 7 scenarios)
+python test/run_test_plan.py --model Sigmoid --bootstrap-n 100
+python test/run_test_plan.py --model Gaussian --bootstrap-n 100
+
+# Table 6 — 13 real targets, offline (bootstrap 100 by default)
+python test/run_test_plan_real.py
+# or, equivalently, the standalone driver:
 python test/certify_13.py --out certify13_out
 # → certify13_out/certify_13_results.csv, certify13_out/table6_rows.tex
 
@@ -406,6 +413,13 @@ Parameters: semi-major axis `a`, semi-minor axis `b`, position angle `phi` (radi
 
 For Spitzer GLIMPSE 8μm images of the Churchwell+ (2006) bubble catalog.
 
+Two routes:
+
+- **Offline (default, used for Table 6)** — `python test/run_test_plan_real.py`
+  runs the thirteen pre-cleaned targets in `test/test_data/certify13/`.
+- **Full pipeline** — `python test/run_test_plan_real.py --download` walks the
+  five steps below, starting from the catalog query.
+
 ### End-to-End Flow
 
 ```
@@ -416,7 +430,7 @@ For Spitzer GLIMPSE 8μm images of the Churchwell+ (2006) bubble catalog.
 [5] test_report.py             → HTML report
 ```
 
-Unified entry point: `python run_test_plan_real.py`
+Unified entry point: `python test/run_test_plan_real.py --download`
 
 ### Preprocessing: Point Source Removal
 
@@ -499,18 +513,18 @@ Full parameter documentation in `hii_detection_config.yaml`. Priority: **explici
 
 ## Running Tests
 
+All test commands are run from the cloned repository root (see
+[Run Tests](#run-tests) above); `python -m test…` does not work because the
+name collides with the standard-library `test` package.
+
 ```bash
-# Synthetic model tests
-python run_test_plan.py                          # All 4 models × 4 test types
-python run_test_plan.py --model "Sigmoid"        # Single model
-python run_test_plan.py --bootstrap-n 0          # Skip bootstrap (fastest)
-
-# Real data
-python run_test_plan_real.py                     # Full pipeline
-python run_test_plan_real.py --only-plot         # Re-plot only
-
-# Quick verification after packaging
-python quick_test.py                             # Sigmoid + Gaussian + Real
+python test/run_test_plan.py                     # 7 synthetic models × 7 scenarios
+python test/run_test_plan.py --model Sigmoid     # one model family only
+python test/run_test_plan.py --bootstrap-n 0     # skip bootstrap (fastest)
+python test/run_test_plan_real.py                # 13 targets, offline
+python test/run_test_plan_real.py --download     # catalog → download → preprocess
+python test/run_test_plan_real.py --only-plot    # re-plot saved results
+python test/quick_test.py                        # 2 synthetic + 1 real, ~17 min
 ```
 
 ---
@@ -528,18 +542,25 @@ boundary_detection/                # Core package
 ├── find_global_optimal_boundary.py  # Polar transform
 ├── bootstrap_boundary.py          # Bootstrap uncertainty
 ├── hii_detection_config.yaml      # Algorithm parameters
-└── data/                          # Bundled data (catalog + FITS)
+└── data/                          # Bundled catalog CSV + image manifest
 
 test/                              # Test suite
-├── test_models.py                 # 4 synthetic model generators
+├── test_models.py                 # 7 synthetic model generators
+├── test_generators.py             # Radial profiles + 2D image generation
 ├── test_runner.py                 # baseline/noise/center/rmax
+├── test_runner_elliptical.py      # Elliptical prior tests
+├── test_analysis.py               # Expected boundary + MRE/RMS metrics
 ├── test_diagnostics.py            # Diagnostic plots (overlay/pipeline/error)
 ├── test_report.py                 # MD + HTML report
 ├── run_test_plan.py               # Synthetic test orchestrator
-├── run_test_plan_real.py          # Real data pipeline orchestrator
+├── run_test_plan_elliptical.py    # Elliptical test orchestrator
+├── run_test_plan_real.py          # Real data: offline 13 targets, or --download
+├── certify_13.py                  # 13-target certification → Table 6 CSV/LaTeX
+├── test_data/certify13/           # 13 cleaned images + noise maps + sources_13.json
 ├── preprocess_glimpse.py          # à trous wavelet point source removal
 ├── fetch_bubble_catalog.py        # Vizier catalog query
 ├── download_glimpse_images.py     # IRSA SIA download
 ├── test_real_bubbles.py           # Real image detection
-└── quick_test.py                  # Quick smoke test
+├── quick_test.py                  # Quick smoke test
+└── test_config*.yaml              # Test parameters (seed 43, bootstrap 100)
 ```

@@ -195,8 +195,8 @@ setup(
     python_requires='>=3.10',
     include_package_data=True,
     package_data={{
-        'test': ['test_data/certify13/*.fits', 'test_data/certify13/*.json', '*.yaml'],
-        '{PKG_NAME}': ['data/catalog/*.csv', 'data/images/*.json'],
+        'test': ['test_data/certify13/*.fits', 'test_data/certify13/*.json', '*.yaml', '*.md'],
+        '{PKG_NAME}': ['hii_detection_config.yaml', 'data/catalog/*.csv', 'data/images/*.json'],
     }},
 )
 '''
@@ -367,13 +367,16 @@ def _ensure_doc_files():
         if saved is not None:
             test_readme.write_text(saved)
             print(f'  doc: test/{filename} (restored)')
-        elif test_readme.exists():
-            print(f'  doc: test/{filename}')
         else:
-            src = SOURCE_DIR / 'package' / 'test' / filename
-            if src.exists():
+            # Root test/ is authoritative; fall back to the packaged copy.
+            src = SOURCE_DIR / 'test' / filename
+            if not src.exists():
+                src = SOURCE_DIR / 'package' / 'test' / filename
+            if src.exists() and src != test_readme:
                 shutil.copy2(src, test_readme)
-                print(f'  doc: test/{filename} (copied from source)')
+                print(f'  doc: test/{filename} (copied from {src.parent.parent.name}/)')
+            elif test_readme.exists():
+                print(f'  doc: test/{filename}')
             else:
                 print(f'  doc: test/{filename} — MISSING (create manually)')
 
